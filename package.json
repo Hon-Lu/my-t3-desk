@@ -1,5 +1,5 @@
 {
-  "name": "my-t3-frontend",
+  "name": "my-t3-desk",
   "private": true,
   "scripts": {
     "build": "node scripts/build.cjs",
