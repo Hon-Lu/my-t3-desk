@@ -1,6 +1,7 @@
 // Keep only local bookmarks, read receipts and identifiers. The provider owns
 // memory contents and T3 owns messages, drafts, folder permissions and files.
 function createPanelModel(api) {
+  const rules = api.taskRules || require("./journal.cjs");
   const t = (en, cn) => api.locale?.() === "zh" ? cn : en;
   function timestamp(value) {
     const time = value?.epochMilliseconds ?? value;
@@ -189,6 +190,7 @@ function createPanelModel(api) {
   }
 
   function bucket(task) {
+    if (rules.archived(task)) return "archive";
     if (task.state === "active" || task.state === "done") return task.state;
     return "inbox";
   }
@@ -220,21 +222,27 @@ function createPanelModel(api) {
   function alreadyLinked(ctx, message) {
     if (!complete(message)) return null;
     const rev = revision(message.text);
-    return tasks(ctx).find((t) => t.threadId === ctx.thread?.id &&
-      t.versions.some((v) => v.id === message.id && v.rev === rev));
+    const linked = t => t.threadId === ctx.thread?.id &&
+      t.versions.some((v) => v.id === message.id && v.rev === rev);
+    return tasks(ctx).find(linked) || api.taskHistory?.archivedLink?.(ctx, linked);
   }
 
   // Check the version that was actually displayed, including when another
   // desktop window has attached a new reply while this panel was open.
   function change(ctx, snapshot, action, message = null) {
     const items = tasks(ctx);
+    const previous = action === "create" ? null : { ...snapshot };
     let task = items.find((t) => t.id === snapshot.id);
+    if (!task && rules.archived(snapshot)) {
+      const saved = api.taskHistory?.archivedTask(ctx, snapshot.id);
+      if (saved) task = { ...saved, versions: saved.versions.map(v => ({ ...v })) };
+    }
     if (action === "create") {
       if (!ctx.thread?.id) throw new Error(t("Open an agent chat first.", "请先打开智能体的对话。"));
       const title = snapshot.title?.trim().slice(0, 100);
       if (!title) throw new Error(t("Enter a task name.", "请输入任务名称。"));
       task = {
-        id: crypto.getRandomValues(new Uint32Array(4)).join("-"), threadId: ctx.thread.id, threadTitle: ctx.thread.title,
+        id: crypto.getRandomValues(new Uint32Array(4)).join("-"), threadId: ctx.thread.id, threadTitle: ctx.thread.title || "",
         title, state: snapshot.state, versions: [],
       };
     } else if (!task || task.versions.length !== snapshot.versions.length ||
@@ -252,24 +260,29 @@ function createPanelModel(api) {
         throw new Error(t("Choose a newer reply to update this task.", "请选择更新的回复来更新任务。"));
       }
       task.versions.push(version);
+      delete task.manualLink;
+      delete task.note;
       if (action === "link") task.state = "check";
     } else if (action === "accept") {
-      if (task.state !== "check" || !reply(task)) throw new Error(t("Open the source reply before accepting it.", "请先打开原对话中的回复，再进行验收。"));
+      if (task.state !== "check" || task.manualLink || !reply(task)) throw new Error(t("Open the source reply before accepting it.", "请先打开原对话中的回复，再进行验收。"));
       latestVersion.acceptedAt = Date.now();
       task.state = "done";
-    } else if (action === "undo") {
+    } else if (action === "reopen" && task.state === "done") {
+      task.state = "active";
+    } else if (action === "undo" && task.state === "done" && latestVersion) {
       latestVersion.acceptedAt = null;
       task.state = "check";
     } else if (action === "active") {
       task.state = "active";
-    } else if (action === "review" && latestVersion) {
+    } else if (action === "review" && latestVersion && !latestVersion.acceptedAt && !task.manualLink) {
       task.state = "check";
     } else if (action !== "remove" && action !== "create") {
       throw new Error(t("This action is unavailable.", "此操作暂不可用。"));
     }
-    task.updatedAt = Date.now();
+    task.updatedAt = Math.max(Date.now(), (task.updatedAt || 0) + 1);
     const others = items.filter((item) => item.id !== task.id);
     api.store(key(ctx, "tasks-v1"), action === "remove" ? others : [task, ...others]);
+    api.taskChanged?.(ctx, previous, action === "remove" ? null : task);
     return task;
   }
 
@@ -277,7 +290,7 @@ function createPanelModel(api) {
     return tasks(api.current()).filter((task) => bucket(task) === "inbox").length;
   }
 
-  return { tasks, bucket, latest, complete, alreadyLinked, reply, change, count, memoryIndex };
+  return { tasks, bucket, latest, complete, alreadyLinked, reply, change, count, memoryIndex, rules, timestamp };
 }
 
 const paths = {
@@ -397,6 +410,7 @@ function createPanels(api) {
     const view = mounted;
     mounted = null;
     pages.set(view.kind, view.snapshot());
+    view.release?.();
     clearInterval(view.timer);
     window.removeEventListener("focus", view.refresh);
     document.removeEventListener("visibilitychange", view.refresh);
@@ -535,14 +549,16 @@ function createPanels(api) {
     let loading = false, busy = false, error = "", instructions = null;
     let { info = false, selected = null, category = "inbox", tracking = null, accepted = null,
       group = null, search = "", find = false, modified = false, all = false, zeros = false,
-      scroll = 0 } = page;
+      archivePage = 0, scroll = 0 } = page;
+    let history, historyVersion, loadingHistory, historyError;
     let memory = kind === "memory" ? feed?.index : null;
     const provider = providers[ctx.thread?.provider];
     function snapshot() {
       return { info, selected, category, tracking, accepted, group, search, find, modified,
-        all, zeros, scroll, top: content.scrollTop };
+        all, zeros, archivePage, scroll, top: content.scrollTop };
     }
     const view = { kind, root, identity, locale, sync, refresh, track, snapshot,
+      release: kind === "tasks" ? () => api.taskHistory?.release(ctx) : null,
       receive: kind === "memory" ? receive : null };
     mounted = view;
     const current = () => mounted === view && identity === scope(api.current());
@@ -553,7 +569,8 @@ function createPanels(api) {
     // the selected task, unsaved task title, version target or search query.
     function taskSnapshot() {
       const reply = model.latest(ctx.thread.id);
-      return JSON.stringify([reply?.id, reply?.text?.length, model.tasks(ctx)]);
+      return JSON.stringify([reply?.id, reply?.text?.length, api.taskHistory?.version(ctx),
+        model.tasks(ctx).map(task => [task.id, task.updatedAt, model.bucket(task)])]);
     }
     let lastTasks = kind === "tasks" ? taskSnapshot() : null;
     function sync(language, updated) {
@@ -633,9 +650,18 @@ function createPanels(api) {
       const caption = tracking ? t("Track task", "跟踪任务") : selected ? (kind === "tasks" ? t("Task details", "任务详情") : t("Memory details", "记忆详情")) : labels[kind];
       head.replaceChildren();
       if (selected || tracking) head.append(tool(t("Back to list", "返回列表"), "left", () => setSelected(null)));
+      else if (category === "archive") head.append(tool(t("Back to accepted tasks", "返回已验收任务"), "left", () => {
+        category = "done";
+        history = null;
+        search = "";
+        archivePage = 0;
+        api.taskHistory?.release(ctx);
+        paint(0);
+      }));
       else if (group) head.append(tool(t("Back to recent memories", "返回最近的记忆"), "left", () => openGroup(null)));
       if (source) head.append(badge(source));
-      const title = node("b", "mta-p-grow mta-p-clip", source?.name || caption);
+      const title = node("b", "mta-p-grow mta-p-clip", !tracking && !selected && category === "archive"
+        ? t("Archived tasks", "已归档任务") : source?.name || caption);
       title.title = source?.path || title.textContent;
       head.append(title);
       if (kind === "memory" && provider) head.append(span("mta-p-provider", provider));
@@ -661,7 +687,9 @@ function createPanels(api) {
       help.hidden = !info;
       if (info) {
         const details = {
-          tasks: t(
+          tasks: ctx.agent.tools !== false && api.toolsAvailable?.(ctx.agent) ? t(
+            "Ask in chat to track a follow-up, decision or delivery. You can also bookmark a reply. Only you can accept a version. T3 handles tool permissions separately.",
+            "在对话中请智能体跟踪后续工作、待决定事项或交付成果，也可以手动跟踪回复。只有你能验收版本，工具授权仍由 T3 处理。") : t(
             "Track replies or create a task for this chat. Attach a newer reply to review it as a new version. Acceptance is a local bookmark only. Tool approvals stay in T3.",
             "可以跟踪回复，也可以为当前对话新建任务。关联新的回复后，可将其作为新版本验收。验收只在本地记录，工具授权仍在 T3 中进行。"),
           memory: t(
@@ -796,7 +824,13 @@ function createPanels(api) {
       // @memory and @task look like file mentions to T3. Keep the reference
       // readable without silently attaching a file or the entire memory index.
       const source = row.group.home ? ctx.agent.name : row.group.name;
-      return ref("[" + t("Memory", "记忆") + " · " + source + "] “" + title + "” (" + row.path + ")");
+      return leave(async () => {
+        const id = await api.memoryReference?.(ctx, row);
+        if (!current() || api.current().memoryAccount !== ctx.memoryAccount)
+          throw new Error(t("Chat or account changed. Reference the memory again.", "对话或账号已更改，请重新引用记忆。"));
+        const detail = id ? "memory_lookup source=" + JSON.stringify(row.group.home ? "agent" : source) + " id=" + id : row.path;
+        await api.reference("[" + t("Memory", "记忆") + " · " + source + "] “" + title + "” (" + detail + ")", ctx.thread.id);
+      });
     }
 
     function pendingBadge(row) {
@@ -851,18 +885,20 @@ function createPanels(api) {
         link(t("More from this source", "查看更多同来源的记忆"), () => openGroup(group.path), "right"));
     }
 
-    function searchBox() {
+    function searchBox(archive = false) {
       const field = node("input");
       field.type = "search";
       field.value = search;
-      field.placeholder = group ? t("Search this source", "搜索此来源") : t("Search all memories", "搜索全部记忆");
+      field.placeholder = archive ? t("Search archived tasks", "搜索已归档任务") :
+        group ? t("Search this source", "搜索此来源") : t("Search all memories", "搜索全部记忆");
       field.autocomplete = "off";
-      field.setAttribute("aria-label", t("Search memories", "搜索记忆"));
+      field.setAttribute("aria-label", archive ? field.placeholder : t("Search memories", "搜索记忆"));
       function update() {
         search = field.value;
         const results = content.querySelector(".mta-p-results");
         results.replaceChildren();
-        listMemory(results);
+        if (archive) { archivePage = 0; listHistory(results); }
+        else listMemory(results);
         content.scrollTop = 0;
       }
       field.addEventListener("input", (e) => { if (!e.isComposing) update(); });
@@ -989,13 +1025,28 @@ function createPanels(api) {
       api.changed();
     }
 
-    function track(message, updateId) {
-      if (!current() || kind !== "tasks") return;
+    async function track(message, updateId) {
+      if (!current() || busy || kind !== "tasks") return;
       if (!ctx.thread?.id) return api.toast(t("Open an agent chat first.", "请先打开智能体的对话。"));
       const reply = message || model.latest(ctx.thread.id);
       if (reply && !model.complete(reply)) return api.toast(t("Wait for a completed reply to track.", "请等回复完成后再跟踪。"));
-      const existing = model.alreadyLinked(ctx, reply);
-      if (existing && message) {
+      let existing = model.alreadyLinked(ctx, reply);
+      // Only an explicit bookmark of an old reply warrants an archive lookup.
+      if (!existing && reply && !history && api.taskHistory &&
+          model.timestamp(reply.createdAt) <= Date.now() - model.rules.retention) {
+        busy = true;
+        try {
+          const rows = await api.taskHistory.history(ctx);
+          if (!current()) return;
+          existing = model.alreadyLinked(ctx, reply);
+          if (existing && model.bucket(existing) === "archive") {
+            history = rows;
+            historyVersion = api.taskHistory.version(ctx);
+          } else api.taskHistory.release(ctx);
+        } catch (e) { return report(e); }
+        finally { busy = false; }
+      }
+      if (existing && (message || model.bucket(existing) === "archive")) {
         category = model.bucket(existing);
         setSelected(existing.id);
         return;
@@ -1110,17 +1161,19 @@ function createPanels(api) {
       const version = task.versions.length;
       const label = "[" + t("Task", "任务") + (version ? " · v" + version : "") + "] “" + task.title + "”";
       const location = elsewhere ? t(" (from “" + chatTitle(task) + "”)", "（来自“" + chatTitle(task) + "”）") : "";
-      return ref(label + location, elsewhere ? ctx.thread.id : task.threadId);
+      const target = !elsewhere && task.state === "done" && api.toolsAvailable?.(ctx.agent) && ctx.agent.tools !== false
+        ? " (task_list id=" + task.id + ")" : "";
+      return ref(label + location + target, elsewhere ? ctx.thread.id : task.threadId);
     }
 
     function taskRow(task) {
       const v = task.versions.length;
       const open = button(task.title, () => setSelected(task.id), "mta-p-item mta-p-grow",
         span("mta-p-summary", task.title),
-        span("mta-p-row mta-p-meta", span("mta-p-clip", chatTitle(task)), "· " + relative(task.updatedAt), v > 0 && "· v" + v));
+        span("mta-p-row mta-p-meta", span("mta-p-clip", chatTitle(task)), "· " + relative(task.updatedAt) + (v ? " · v" + v : "")));
       const line = div("mta-p-row mta-p-record mta-p-task", open,
         tool(t("Follow up in original chat", "在原对话中追问"), "at", () => follow(task)));
-      if (task.state === "check" && model.reply(task)) {
+      if (task.state === "check" && !task.manualLink && model.reply(task)) {
         line.append(tool(t("Accept v", "验收 v") + v, "check", () => save(task, "accept"), "mta-p-accept"));
       }
       return line;
@@ -1136,30 +1189,59 @@ function createPanels(api) {
       const actions = div("mta-p-row mta-p-actions",
         action(task.state === "ask" ? t("Answer in chat", "在对话中回答") : t("Follow up in chat", "在对话中追问"), "at", false, () => follow(task)));
       const body = node("article", "mta-p-reading",
-        div("mta-p-row mta-p-meta", icon("bookmark"), name(status[task.state]),
-          relative(task.updatedAt), v > 0 && "· v" + v),
+        div("mta-p-row mta-p-meta", icon("bookmark"), name(model.bucket(task) === "archive" ? t("Archived", "已归档") : status[task.state]),
+          relative(task.updatedAt) + (v ? " · v" + v : "")),
         node("h2", "", task.title));
+      if (task.note && task.note !== message?.text?.trim()) body.append(note(task.note));
+      if (task.manualLink) body.append(hint(t("Select the delivery reply in the original chat to link it.",
+        "请在原对话中选择要关联的交付回复。")));
       if (message) body.append(markdown(message.text));
       else if (v) body.append(hint(t("The original reply isn’t loaded or has changed. Open the source chat to check it.", "原回复尚未加载或已变更。请打开原对话进行核对。")));
       else body.append(note(t("Waiting for a linked reply.", "等待关联回复。")));
       if (old >= 0 && old < v - 1) body.append(hint(t(
         "You accepted v" + (old + 1) + ". Review this version separately.",
         "你已验收 v" + (old + 1) + "，当前版本需要单独验收。")));
+      if (v > 1) {
+        const list = div("mta-p-history");
+        list.hidden = true;
+        const toggle = link(t("Previous versions", "历史版本"), () => {
+          list.hidden = !list.hidden;
+          toggle.setAttribute("aria-expanded", String(!list.hidden));
+          list.replaceChildren();
+          if (list.hidden) return;
+          for (let i = v - 2; i >= 0; i--) {
+            const version = task.versions[i];
+            const reply = model.reply(task, version);
+            list.append(div("mta-p-row mta-p-meta", "v" + (i + 1) + " · " + relative(version.at) +
+              (version.acceptedAt ? " · " + t("Accepted", "已验收") : "")),
+              reply ? markdown(reply.text) : note(t("Original reply unavailable.", "原回复暂不可用。")));
+          }
+        }, "right");
+        toggle.setAttribute("aria-expanded", "false");
+        body.append(toggle, list);
+      }
       body.append(div("mta-p-reference", note(t("Original chat", "原对话")), origin));
       footer.append(actions);
-      if (task.state === "check" && message) {
+      if (task.state === "check" && !task.manualLink && message) {
         actions.append(action(t("Accept v", "验收 v") + v, "check", true, () => save(task, "accept")));
         body.append(note(t("Acceptance only records this version. It grants no permissions and runs no commands.", "验收只记录当前版本，不授予权限，也不会执行命令。")));
       }
-      if (task.state === "done") actions.append(link(t("Undo acceptance", "撤销验收"), () => save(task, "undo")));
+      if (task.state === "done") {
+        actions.append(action(t("Reopen", "重新打开"), "refresh", false, () => save(task, "reopen")));
+        body.append(link(t("Undo acceptance", "撤销验收"), () => save(task, "undo")));
+      }
+      if (task.state === "active" && old >= 0 && old === v - 1)
+        body.append(note(t("You accepted this version. New work stays on this task.", "此版本已验收，后续工作会保留在同一任务中。")));
       if (task.state === "ask") actions.append(link(t("Move to active", "移至进行中"), () => save(task, "active")));
-      if (task.state === "active" && message) actions.append(link(t("Move to review", "移至待验收"), () => save(task, "review")));
+      if (task.state === "active" && message && !task.manualLink && old !== v - 1)
+        actions.append(link(t("Move to review", "移至待验收"), () => save(task, "review")));
       if (ctx.thread?.id && ctx.thread.id !== task.threadId) {
         body.append(link(t("Reference in “" + ctx.thread.title + "”", "在“" + ctx.thread.title + "”中引用"), () => follow(task, true), "at"));
       }
       if (ctx.thread?.id === task.threadId) {
         const latest = model.latest(ctx.thread.id);
-        if (latest && !model.alreadyLinked(ctx, latest)) {
+        if (latest && !model.alreadyLinked(ctx, latest) &&
+            (!task.versions.length || model.timestamp(latest.createdAt) >= task.versions.at(-1).at)) {
           body.append(link(t("Link latest reply as v", "将最新回复关联为 v") + (v + 1), () => track(latest, task.id), "plus"));
         }
       }
@@ -1171,22 +1253,83 @@ function createPanels(api) {
       return body;
     }
 
+    function loadHistory() {
+      if (historyError) {
+        content.append(hint(t("Couldn’t load the archive.", "无法加载归档。")),
+          link(t("Try again", "重试"), () => { historyError = null; paint(); }, "refresh"));
+        return;
+      }
+      content.append(empty(t("Loading archived tasks…", "正在加载已归档任务…")));
+      if (loadingHistory) return;
+      loadingHistory = api.taskHistory.history(ctx).then(rows => {
+        if (!current() || category !== "archive") return;
+        history = rows;
+        historyVersion = api.taskHistory.version(ctx);
+      }).catch(() => { historyError = true; }).finally(() => {
+        loadingHistory = null;
+        if (current() && category === "archive") paint();
+      });
+    }
+
+    function listHistory(out) {
+      const rows = history.filter(item => model.rules.matches(item, search));
+      const size = 20;
+      archivePage = Math.min(archivePage, Math.max(0, Math.ceil(rows.length / size) - 1));
+      const start = archivePage * size;
+      const end = Math.min(start + size, rows.length);
+      if (!rows.length) out.append(empty(search.trim() ? t("No matching tasks.", "没有匹配的任务。") :
+        t("Tasks appear here 30 days after acceptance.", "任务验收满 30 天后会在此显示。")));
+      else out.append(...rows.slice(start, end).map(taskRow));
+      const prev = tool(t("Previous page", "上一页"), "left", () => { archivePage--; paint(0); });
+      const next = tool(t("Next page", "下一页"), "right", () => { archivePage++; paint(0); });
+      prev.disabled = !start;
+      next.disabled = end >= rows.length;
+      footer.replaceChildren(name(rows.length
+        ? (start + 1) + "–" + end + " / " + rows.length : t("Archived tasks", "已归档任务")));
+      if (rows.length > size) footer.append(prev, next);
+    }
+
     function showTasks() {
       const tasks = model.tasks(ctx);
       lastTasks = taskSnapshot();
-      if (tracking) return trackingForm(tasks);
-      if (selected) return content.append(taskDetail(tasks.find((task) => task.id === selected)));
+      if (history && category !== "archive") {
+        history = null;
+        api.taskHistory?.release(ctx);
+      }
+      if (category === "archive") {
+        if (!history || historyVersion !== api.taskHistory?.version(ctx)) return loadHistory();
+        if (!tracking && !selected) {
+          content.append(searchBox(true));
+          const results = div("mta-p-results");
+          content.append(results);
+          return listHistory(results);
+        }
+      }
+      const prior = category === "archive" && history?.find(t => t.id === (tracking?.updateId || selected));
+      if (tracking) return trackingForm(prior && !tasks.some(t => t.id === prior.id) ? tasks.concat(prior) : tasks);
+      if (selected) return content.append(taskDetail(tasks.find((task) => task.id === selected) || prior));
       const tabs = filters(t("Task status", "任务状态"));
       for (const [id, title] of [["inbox", t("Inbox", "收件箱")], ["active", t("Active", "进行中")], ["done", t("Accepted", "已验收")]]) {
         const count = tasks.filter((task) => model.bucket(task) === id).length;
         tabs.append(tab(title, category === id, () => { category = id; paint(0); }, count));
       }
       content.append(tabs);
-      const undo = accepted && tasks.find((task) => task.id === accepted.id && task.state === "done");
+      if (category === "done") {
+        content.append(button(t("Archived tasks", "已归档任务"), () => {
+          category = "archive";
+          historyError = null;
+          search = "";
+          archivePage = 0;
+          paint(0);
+        }, "mta-p-source", icon("clock"), name(t("Archived tasks", "已归档任务")),
+        span("mta-p-count", t("After 30 days", "验收满 30 天")), icon("right")));
+      }
+      const undo = accepted && tasks.find((task) => task.id === accepted.id && model.bucket(task) === "done");
       if (undo) content.append(div("mta-p-row mta-p-undo", icon("check"), name(t("Accepted “", "已验收“") + undo.title + "”"),
         link(t("Undo", "撤销"), () => save(undo, "undo"))));
       const items = tasks.filter((task) => model.bucket(task) === category);
-      if (!items.length) content.append(empty(category === "inbox" ? t("No decisions or reviews pending.", "没有待决定或待验收的任务。") : t("No tasks here yet.", "暂无任务。")));
+      if (!items.length) content.append(empty(category === "inbox" ? t("No decisions or reviews pending.", "没有待决定或待验收的任务。") :
+        category === "done" ? t("No tasks accepted in the last 30 days.", "最近 30 天没有已验收的任务。") : t("No tasks here yet.", "暂无任务。")));
       for (const [id, label] of Object.entries(status)) {
         const section = items.filter((t) => t.state === id);
         if (section.length) content.append(div("mta-p-row mta-p-status " + "mta-p-" + id,

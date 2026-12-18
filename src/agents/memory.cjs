@@ -2,14 +2,17 @@
 
 // Kept self-contained so the build can embed it in T3's existing frontend bundle.
 // No persistent store, shell, provider calls or writes. Never treat a memory as a command.
-async function readMemories({ provider, sources, home, readFile, listEntries, signal }) {
+async function readMemories({ provider, sources, home, readFile, listEntries, signal, codexVersion }) {
   const rows = sources.map(({ name, path }) => ({ name, path, entries: [] }));
   if (!rows.length) return rows;
   const unavailable = "Could not read native memory.";
   const partial = "Some native memories are unavailable or incomplete.";
-  const codexDir = (home || "~/.codex") + "/memories";
-  const codexFile = codexDir + "/MEMORY.md";
-  const notesDir = codexDir + "/extensions/ad_hoc/notes";
+  let codexFile, notesDir;
+  function selectIndex(version) {
+    const dir = (home || "~/.codex") + (version === "v2" ? "/memories_v2" : "/memories");
+    codexFile = dir + "/MEMORY.md";
+    notesDir = dir + "/extensions/ad_hoc/notes";
+  }
   const check = () => signal?.throwIfAborted();
   const stamp = (v) => {
     if (!/^\d{4}-\d{2}-\d{2}(?:[T ]|$)/.test(v || "")) return 0;
@@ -337,9 +340,22 @@ async function readMemories({ provider, sources, home, readFile, listEntries, si
   if (provider === "claude") await claude();
   else if (provider === "codex") {
     try {
-      const index = await read(valid[0], codexFile);
-      if (index) codex(index);
-      await codexNotes();
+      selectIndex(codexVersion);
+      let index = await read(valid[0], codexFile);
+      // The panel can read the indexes but should not read provider config
+      // containing secrets. Never combine two generations of the same store.
+      if (index === null && codexVersion === "auto") {
+        selectIndex("v2");
+        index = await read(valid[0], codexFile);
+        if (index === null) selectIndex("v1");
+        else codexVersion = "v2";
+      }
+      if (codexVersion === "v2" && !/^# Task Group:/im.test(index || "")) {
+        for (const row of valid) row.error = unavailable;
+      } else {
+        if (index) codex(index);
+        await codexNotes();
+      }
     } catch {
       check();
       for (const row of valid) row.error = unavailable;
@@ -355,4 +371,14 @@ async function readMemories({ provider, sources, home, readFile, listEntries, si
   return rows;
 }
 
-module.exports = { readMemories };
+// Use the same input in the browser and Node. A draft may outlive a login,
+// provider switch, edit, consolidation, or project move. Treat it as stale then.
+function referenceInput(grant, source, item) {
+  let root = source.replaceAll("\\", "/").replace(/\/+$/, "");
+  if (/^[a-z]:\//i.test(root)) root = root.toLowerCase();
+  const file = item.path.replaceAll("\\", "/").match(/\/(?:memories(?:_v2)?\/|projects\/[^/]+\/memory\/).+$/)?.[0];
+  return JSON.stringify([grant.environment, grant.agent, grant.provider, grant.instance, grant.account,
+    root, file, item.title, item.body, !!item.pending]);
+}
+
+module.exports = { readMemories, referenceInput };

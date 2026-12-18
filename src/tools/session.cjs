@@ -1,0 +1,139 @@
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+const { DatabaseSync } = require("node:sqlite");
+const { revision } = require("../agents/journal.cjs");
+
+const SERVER = "my_t3_agents";
+const safeId = id => typeof id === "string" && /^[a-z0-9][a-z0-9:_-]{0,159}$/i.test(id);
+const key = file => {
+  const name = path.resolve(file);
+  return process.platform === "win32" ? name.toLowerCase() : name;
+};
+
+function reject(message) {
+  const error = new Error(message);
+  error.public = true;
+  throw error;
+}
+
+// T3's stdio transport supplies a thread id, but ordinary terminals can have
+// one too. Check the project, explicit enrollment, live provider and T3's own
+// root run. Never execute SQL supplied by the caller or write to T3's store.
+function createSession({ home, environment, agent, project, thread = process.env.T3CODE_THREAD_ID }) {
+  if (![agent, project, environment, thread].every(safeId)) reject("No active Agent chat.");
+  const data = path.join(home, "userdata");
+  if (fs.readFileSync(path.join(data, "environment-id"), "utf8").trim() !== environment)
+    reject("Wrong T3 environment.");
+  const db = new DatabaseSync(path.join(data, "statev2.sqlite"), { readOnly: true });
+  db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=400");
+  const base = db.prepare("SELECT workspace_root FROM projection_projects WHERE project_id=?").get(project)?.workspace_root;
+  if (!base) { db.close(); reject("Unknown Agent project."); }
+  const root = path.join(base, ".my-t3-agents", environment, agent);
+  const registration = path.join(root, "chats", encodeURIComponent(thread) + ".json");
+  function row(sql, ...args) {
+    const item = db.prepare(sql).get(...args);
+    return item?.payload_json ? JSON.parse(item.payload_json) : null;
+  }
+  function context() {
+    if (key(fs.realpathSync(registration)) !== key(path.join(fs.realpathSync(base), path.relative(base, registration)))) reject("Untrusted Agent registration.");
+    for (const folder of ["events", "pending", path.join("pending", encodeURIComponent(thread))]) {
+      const name = path.join(root, folder);
+      if (fs.existsSync(name) && fs.lstatSync(name).isSymbolicLink()) reject("Untrusted task storage.");
+    }
+    const grant = JSON.parse(fs.readFileSync(registration, "utf8"));
+    const active = row("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=? AND project_id=? AND deleted_at IS NULL AND archived_at IS NULL", thread, project);
+    const target = db.prepare("SELECT workspace_root,tracked_folders_json FROM projection_projects WHERE project_id=? AND archived_at IS NULL AND deleted_at IS NULL").get(project);
+    if (!target || !active || active.lineage?.parentThreadId || active.delegatedFrom ||
+        active.toolOverrides?.mcpServers?.[SERVER] !== true ||
+        grant.environment !== environment || grant.agent !== agent || grant.thread !== thread ||
+        grant.project !== project || key(target.workspace_root) !== key(base) || key(base) !== key(grant.root) ||
+        grant.instance !== active.providerInstanceId || !["codex", "claude"].includes(grant.provider))
+      reject("This thread is not an enrolled top-level Agent chat.");
+    return { grant, active, folders: JSON.parse(target.tracked_folders_json || "[]").filter(f => !f.discovered) };
+  }
+  function runById(id) {
+    return row("SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id=? AND run_id=?", thread, id);
+  }
+  function current() {
+    const ctx = context();
+    const live = db.prepare("SELECT run_id,provider_instance_id,provider FROM orchestration_v2_projection_runs WHERE thread_id=? AND status IN ('running','waiting') LIMIT 2").all(thread);
+    const driver = ctx.grant.provider === "codex" ? "codex" : "claudeAgent";
+    if (live.length !== 1 || live[0].provider_instance_id !== ctx.grant.instance || live[0].provider !== driver)
+      reject("The current Agent turn could not be verified.");
+    const run = runById(live[0].run_id);
+    if (!run?.rootNodeId || !run.providerThreadId) reject("Agent turn is still starting.");
+    // A native child may share the parent's transport. Don't release private
+    // notes or accept mutations while the caller could be a native child.
+    const child = db.prepare("SELECT 1 FROM orchestration_v2_projection_subagents WHERE thread_id=? AND run_id=? AND child_thread_id IS NULL AND completed_at IS NULL LIMIT 1").get(thread, run.id);
+    if (child) reject("Please finish the native subagent work before using Agent tools.");
+    return { ...ctx, run };
+  }
+
+  // A terminal can copy the chat id. Require a matching in-flight tool call
+  // from the root turn as well. T3's projection can trail stdio by a few ticks.
+  async function authorize(name, args) {
+    const ctx = current();
+    const { run } = ctx;
+    for (let i = 0; i < 30; i++) {
+      const calls = db.prepare(
+        "SELECT t.payload_json FROM orchestration_v2_projection_turn_items t JOIN orchestration_v2_projection_nodes n ON n.node_id=t.node_id AND n.thread_id=t.thread_id AND n.run_id=t.run_id " +
+        "WHERE t.thread_id=? AND t.run_id=? AND t.provider_thread_id=? AND n.parent_node_id=? AND t.parent_item_id IS NULL AND t.status='running' AND t.type='dynamic_tool'"
+      ).all(thread, run.id, run.providerThreadId, run.rootNodeId);
+      if (calls.some(({ payload_json }) => {
+        const call = JSON.parse(payload_json);
+        return call.toolSource?.key === "mcp:" + SERVER &&
+          [SERVER + "." + name, "mcp__" + SERVER + "__" + name].includes(call.toolName) &&
+          Object.keys(call.input || {}).length === Object.keys(args).length &&
+          Object.entries(args).every(([k, v]) => call.input?.[k] === v);
+      })) {
+        const latest = current();
+        if (latest.run.id === run.id && latest.grant.account === ctx.grant.account) return latest;
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 60));
+    }
+    reject("Only a verified call in this Agent's main turn can use this tool.");
+  }
+
+  function verify({ runId, receipt, review }) {
+    const run = runById(runId);
+    if (!run || ["cancelled","failed","rolled_back","interrupted"].includes(run.status)) return { discard: true };
+    const waiting = run.status !== "completed";
+    if (waiting && !["running", "waiting"].includes(run.status)) return { discard: true };
+    const calls = db.prepare(
+      "SELECT t.payload_json FROM orchestration_v2_projection_turn_items t JOIN orchestration_v2_projection_nodes n ON n.node_id=t.node_id AND n.thread_id=t.thread_id AND n.run_id=t.run_id " +
+      "WHERE t.thread_id=? AND t.run_id=? AND t.provider_thread_id=? AND n.parent_node_id=? AND t.parent_item_id IS NULL AND t.status='completed' AND t.type='dynamic_tool' AND instr(t.payload_json,?)>0 ORDER BY t.ordinal"
+    ).all(thread, runId, run.providerThreadId, run.rootNodeId, SERVER).map(v => JSON.parse(v.payload_json))
+      .filter(c => c.toolSource?.key === "mcp:" + SERVER &&
+        [SERVER + ".task_update", "mcp__" + SERVER + "__task_update"].includes(c.toolName));
+    const call = calls.find(c => c.output?.some?.(part => {
+      try { return part.type === "text" && JSON.parse(part.text).receipt === receipt; }
+      catch { return false; }
+    }));
+    if (!call) return waiting ? null : { discard: true };
+    if (!review) return {};
+    if (waiting) return null;
+    // A tool call occurs before the final answer. Never attach a progress
+    // message, an async child result or a later turn to that delivery.
+    const deliveries = calls.filter(c => c.input?.state === "review" && c.output?.some?.(part => {
+      try { return !!JSON.parse(part.text).receipt; } catch { return false; }
+    }));
+    if (deliveries.length !== 1) return { manual: true };
+    const replies = db.prepare(
+      "SELECT t.payload_json FROM orchestration_v2_projection_turn_items t JOIN orchestration_v2_projection_nodes n ON n.node_id=t.node_id AND n.thread_id=t.thread_id AND n.run_id=t.run_id " +
+      "WHERE t.thread_id=? AND t.run_id=? AND t.provider_thread_id=? AND n.parent_node_id=? AND t.ordinal>? AND t.parent_item_id IS NULL AND t.status='completed' AND t.type='assistant_message' ORDER BY t.ordinal"
+    ).all(thread, runId, run.providerThreadId, run.rootNodeId, call.ordinal).map(v => JSON.parse(v.payload_json))
+      .filter(m => !m.streaming && m.delivery !== "async" && m.messageId &&
+        (m.phase === "final_answer" || (!m.phase && run.modelSelection?.instanceId === run.providerInstanceId)));
+    if (replies.length !== 1) return { manual: true };
+    const msg = row("SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id=? AND run_id=? AND message_id=? AND role='assistant' AND streaming=0", thread, runId, replies[0].messageId);
+    if (!msg?.text?.trim() || msg.workflowScript || msg.notification || msg.idleCompaction ||
+        msg.nodeId !== replies[0].nodeId || !Number.isFinite(Date.parse(msg.createdAt))) return { manual: true };
+    return { reply: { id: msg.id, rev: revision(msg.text), at: Date.parse(msg.createdAt), acceptedAt: null } };
+  }
+  return { root, data, thread, context, current, authorize, verify, close: () => db.close() };
+}
+
+module.exports = { SERVER, createSession, safeId, reject, key };

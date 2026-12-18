@@ -1,5 +1,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
+const { bindTools, patchLaunch } = require("./agents-tools.cjs");
 const { patchNavigation } = require("./agents-navigation.cjs");
 const { patchStore, patchTabs } = require("./agents-surfaces.cjs");
 
@@ -55,7 +56,8 @@ function patchMain(js, bundle, defaults = {}) {
     /await ([\w$]+)\(([\w$]+),([\w$]+)\.readFile\(\{environmentId:[^;]{1,220}?label:\x60Read file to copy\x60/g,
     "file query"
   );
-  js = patchNavigation(js);
+  const tools = bindTools(js, one);
+  js = patchNavigation(tools.js);
   const [, storeFile] = one(js, /from"(\.\/PierreEntryIcon-[\w-]+\.js)";/g, "panel store");
   const [, command, writer, fileApi] = one(
     js,
@@ -107,6 +109,8 @@ function patchMain(js, bundle, defaults = {}) {
   const binding = `(0,${react}.useLayoutEffect)(()=>{myT3Agents.connect({environmentId:${env},target:${target},router:${sidebar[3]},start:${start},mobile:${sidebar[4]},${actions.bindings}})});`;
   const at = sidebar.index + hook.index;
   const deps = {
+    threadCommands: tools.threads,
+    server: tools.server,
     React: react,
     toastManager,
     navigation: "myT3Navigation",
@@ -156,10 +160,10 @@ function patchDraft(js) {
   );
 }
 
-function prepareAgents(source) {
+function prepareAgents(source, runtime) {
   const dir = path.join(__dirname, "..", "src", "agents");
   const read = (name) => fs.readFileSync(path.join(dir, name), "utf8");
-  const modules = ["locale", "data", "setup", "memory", "panels", "surfaces", "app"].map(
+  const modules = ["locale", "data", "setup", "memory", "journal", "bridge", "panels", "surfaces", "app"].map(
     (name) =>
       "const " +
       name +
@@ -170,7 +174,7 @@ function prepareAgents(source) {
   const bundle =
     "native=>{\n" +
     modules.join("\n") +
-    "\nreturn app.install(native,{...locale,...data,...setup,...memory,...panels,...surfaces})}";
+    "\nreturn app.install(native,{...locale,...data,...setup,...memory,...journal,...bridge,...panels,...surfaces})}";
   const assets = fs.readdirSync(path.join(source, "assets"));
   // Use the same driver fallback as getDefaultProviderInstanceModel while
   // an enabled provider is still loading its model catalog.
@@ -183,6 +187,7 @@ function prepareAgents(source) {
   );
   const patches = [
     ["main", patchMain],
+    ["ownerWindow", (js) => patchLaunch(js, one)],
     ["sourceControlAppAccessToast", patchDraft],
     ["PierreEntryIcon", patchStore],
     ["RightPanelTabs", patchTabs],
@@ -192,7 +197,7 @@ function prepareAgents(source) {
     const name = path.join("assets", files[0]);
     return {
       name,
-      js: patch(fs.readFileSync(path.join(source, name), "utf8"), bundle, { codex, claude }),
+      js: patch(fs.readFileSync(path.join(source, name), "utf8"), bundle, { codex, claude, runtime }),
     };
   });
   return { patches, css: ["app.css", "setup.css", "panels.css"].map(read).join("\n") };

@@ -264,6 +264,9 @@
   .mta-p-search input::-webkit-search-cancel-button { display: none; }
   .mta-p-reading, .mta-p-doc { padding: 4px 0; overflow-wrap: anywhere; }
   .mta-p-reading > .mta-p-meta { margin: 0 0 14px; }
+  .mta-p-history { padding-left: 12px; border-left: 1px solid var(--p-edge); }
+  .mta-p-history .mta-p-meta { margin: 12px 0 4px; }
+  .mta-p-reading > .mta-p-link[aria-expanded="true"] svg { transform: rotate(90deg); }
   .mta-p-reading > h2 { font-size: 17px; line-height: 24px; text-wrap: pretty; margin: 0 0 12px; }
   .mta-p-origin, .mta-p-path { color: var(--p-dim); font-size: 12px; line-height: 18px; margin: 16px 0; }
   .mta-p-origin code { display: block; margin-top: 4px; }

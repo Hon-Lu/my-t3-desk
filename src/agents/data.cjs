@@ -47,6 +47,7 @@ function memoryHome(provider, instance, runtimeHome) {
   const override = environment.find((item) => item.name === key);
   const home =
     runtimeHome ||
+    config.shadowHomePath?.trim() ||
     config.homePath?.trim() ||
     (override ? override.value : provider === "codex" ? "~/.codex" : "~/.claude");
   if (
@@ -198,15 +199,21 @@ function createData(native, getUI, changed, toast, readMemories) {
     const rows = threads(agent),
       thread = rows.find((t) => t.id === id);
     if (!thread) return null;
-    const instance = config()?.settings?.providerInstances?.[thread.instanceId];
-    const live = providers().find((p) => p.instanceId === thread.instanceId);
-    const base = memoryHome(thread.provider, instance, live?.runtimePaths?.homePath);
+    return { agent, thread, threads: rows, environmentId: env(), ...providerScope(thread.instanceId) };
+  }
+  function providerScope(instanceId) {
+    const provider = providerOf(instanceId, providers());
+    const instance = config()?.settings?.providerInstances?.[instanceId];
+    const live = providers().find((p) => p.instanceId === instanceId);
+    const base = memoryHome(provider, instance, live?.runtimePaths?.homePath);
     const auth = live?.auth;
     // An instance can keep its name across logins. Never persist profile data.
     const memoryAccount = JSON.stringify([
       base, auth?.profileId, auth?.workspaceId, auth?.email || auth?.label, auth?.endpoint,
     ]);
-    return { agent, thread, threads: rows, environmentId: env(), memoryAccount, memoryBase: base };
+    // A provider label or a shared workspace name alone cannot identify a login.
+    const identified = auth?.status === "authenticated" && !!(auth.profileId || auth.email);
+    return { provider, identified, memoryAccount, memoryBase: base };
   }
   function target(id) {
     const row = agents().find((a) => a.chats.includes(id));
@@ -467,6 +474,7 @@ function createData(native, getUI, changed, toast, readMemories) {
     const fields = {
       name: input.name,
       avatar: input.avatar,
+      ...(input.tools === undefined ? {} : { tools: input.tools }),
       provider: input.provider,
       path: project.path,
     };
@@ -537,6 +545,7 @@ function createData(native, getUI, changed, toast, readMemories) {
     const rows = await readMemories({
       signal,
       provider: ctx.thread.provider,
+      codexVersion: "auto",
       sources,
       home,
       readFile: (input) => run(files.readFile, input, ctx.environmentId, true),
@@ -546,6 +555,9 @@ function createData(native, getUI, changed, toast, readMemories) {
   }
   return {
     store,
+    run,
+    serverConfig: config,
+    providerScope,
     agents,
     projects,
     get environmentId() {

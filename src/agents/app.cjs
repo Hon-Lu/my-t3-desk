@@ -105,6 +105,18 @@ function install(native, modules) {
     modules.readMemories
   );
   Object.assign(api, { locale, translate: t });
+  const bridge = modules.createBridge(api, native, modules);
+  const save = api.save;
+  api.save = async input => {
+    const previous = input.id && api.agents().find(a => a.id === input.id);
+    await save(input);
+    if (previous && input.tools === false) await bridge.disable(previous);
+  };
+  api.taskChanged = bridge.record;
+  api.taskHistory = bridge;
+  api.taskRules = modules;
+  api.memoryReference = bridge.referenceId;
+  api.toolsAvailable = bridge.available;
   const setup = modules.createSetup(api);
   Object.assign(api, {
     avatar: setup.avatar,
@@ -232,7 +244,10 @@ function install(native, modules) {
         const ok = await native.readLocalApi().dialogs.confirm(question + "\n" + detail, {
           variant: "destructive",
         });
-        if (ok && a.environmentId === api.environmentId) api.remove(a.id);
+        if (ok && a.environmentId === api.environmentId) {
+          await bridge.disable(a);
+          api.remove(a.id);
+        }
       },
     });
     return popup(e, b, a, items);
@@ -390,6 +405,7 @@ function install(native, modules) {
       const groups = api.agents().map((a) => [a, api.threads(a)]);
       const active = api.activeId(),
         ctx = api.current();
+      bridge.observe(ctx);
       renderRail(groups, active);
       const grouped = groupedChatKeys(groups);
       native.navigation.publish(groups, api.store("collapsed") === true, grouped, rail);
@@ -418,6 +434,7 @@ function install(native, modules) {
         )
           schedule();
       });
+      document.addEventListener("visibilitychange", schedule);
       window.addEventListener("storage", (e) => {
         if (e.key?.startsWith("my-t3:agents:v1:")) schedule();
       });
@@ -459,6 +476,6 @@ function install(native, modules) {
     schedule();
   }
   const { Scope, Tabs, Body } = surfaces;
-  return { connect, Scope, Tabs, Body };
+  return { connect, Scope, Tabs, Body, prepareTurn: bridge.prepareTurn };
 }
 module.exports = { install, groupedChatKeys, chatMenuItems };

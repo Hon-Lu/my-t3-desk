@@ -393,6 +393,10 @@ function setupTemplate(edit, projects, t = setupLanguage("en"), railIcon) {
         <div class="mta-switch" id="mta-model" role="group" aria-labelledby="mta-provider-label">
           ${providers.map((k) => button(k, providerIcon(k) + providerNames[k])).join("")}
         </div>
+        <label class="mta-tools">
+          <input type="checkbox" id="mta-tools"><span class="mta-check">${icon("check")}</span>
+          ${t("Let this agent track tasks and look up native memory", "允许此智能体跟踪任务和查阅原生记忆")}
+        </label>
       </section>
       <aside>
         <div class="mta-preview-title">${icon("sidebar")}${t("Sidebar preview", "侧栏预览")}</div>
@@ -483,6 +487,7 @@ function createSetup(api) {
     const action = (key) => modal.querySelector(`[data-mta-action="${key}"]`);
     const name = get("name"), path = get("home"), purpose = get("purpose"), notes = get("notes");
     const confirm = get("confirm");
+    get("tools").checked = agent?.tools !== false;
     const notesButton = action("notes");
     notesButton.setAttribute("aria-controls", "mta-notes-box");
     action("other").setAttribute("aria-controls", "mta-manual");
@@ -507,6 +512,7 @@ function createSetup(api) {
     function data() {
       return {
         id: agent?.id, name: name.value.trim(), avatar: face, provider, projectId: project?.id,
+        tools: get("tools").checked,
         environmentId: project?.environmentId ?? environmentId, path: project?.path ?? path.value.replaceAll("\\", "/").replace(/\/+$/, ""),
         folders, originalFolders: originals, purpose: purpose.value.trim(), notes: notes.value,
         original,

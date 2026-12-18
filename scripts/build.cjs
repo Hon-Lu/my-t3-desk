@@ -5,6 +5,7 @@ const { execFileSync } = require("node:child_process");
 
 const { prepareComposerUsage } = require("./composer-usage.cjs");
 const { prepareAgents } = require("./agents.cjs");
+const { prepareRuntime } = require("./agents-tools.cjs");
 const { preparePreview } = require("./render-theme.cjs");
 
 const root = path.resolve(__dirname, "..");
@@ -46,12 +47,14 @@ if (!html.includes("<head>") || !html.includes("</head>") || !html.includes("t3c
 
 // Validate all client hooks before touching the active desktop frontend.
 const css = fs.readFileSync(path.join(root, "src", "codex.css"), "utf8");
-const agents = prepareAgents(source);
+const runtime = prepareRuntime();
+const agents = prepareAgents(source, runtime?.manifest);
 const patches = new Map(
   [preparePreview(source, css), prepareComposerUsage(source), ...agents.patches].map(({ name, js }) => [name, js]),
 );
 
 // Electron supports reading individual ASAR files but not recursive fs.cpSync.
+runtime?.install();
 fs.mkdirSync(output, { recursive: true });
 for (const name of fs.readdirSync(source, { recursive: true })) {
   if (name === "index.html") continue;
