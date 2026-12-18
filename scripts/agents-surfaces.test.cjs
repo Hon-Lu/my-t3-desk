@@ -1,0 +1,181 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const { createPinPolicy, patchStore, patchTabs } = require("./agents-surfaces.cjs");
+const { createSurfaceState, pinLayout } = require("../src/agents/surfaces.cjs");
+
+const file = { id: "files", kind: "files" };
+const opened = { isOpen: true, surfaces: [file], activeSurfaceId: "files" };
+const closed = { isOpen: false, surfaces: [], activeSurfaceId: null };
+
+test("closing the last native surface leaves an Agent dock open, never forces a hidden dock open", () => {
+  const p = createPinPolicy();
+  p.keys.add("one:chat");
+  const maximized = { ...closed, maximized: true };
+  assert.deepEqual(p.keepOpen("one:chat", opened, maximized), { ...maximized, isOpen: true });
+  assert.equal(p.keepOpen("two:chat", opened, closed), closed);
+  assert.equal(p.keepOpen("one:chat", { ...opened, isOpen: false }, closed), closed);
+  assert.equal(p.keepOpen("one:chat", { ...closed, isOpen: true }, closed), closed);
+  const collapse = { ...opened, isOpen: false };
+  assert.equal(p.keepOpen("one:chat", opened, collapse), collapse);
+});
+
+test("background tab reconciliation preserves the pin without suppressing real changes", () => {
+  const p = createPinPolicy();
+  p.keys.add("one:chat");
+  const pinned = { ...opened, activeSurfaceId: null };
+  const fallback = () => opened;
+  assert.equal(p.reconcile("one:chat", fallback)(pinned), pinned);
+  assert.equal(p.reconcile("one:chat", fallback)(opened), opened);
+  assert.equal(p.reconcile("two:chat", fallback), fallback);
+  const browser = { id: "browser:5", kind: "preview" };
+  const update = () => ({ isOpen: true, surfaces: [browser], activeSurfaceId: browser.id });
+  assert.deepEqual(p.reconcile("one:chat", update)(pinned), {
+    isOpen: true, surfaces: [browser], activeSurfaceId: null,
+  });
+});
+
+test("layout reserves space for the native strip, window controls and document reader", () => {
+  assert.equal(pinLayout(540 - 160 - 96 - 8, 0, false), "labels");
+  assert.equal(pinLayout(360 - 160 - 96 - 8, 1, false), "stack");
+  assert.equal(pinLayout(320 - 140 - 20, 0, false), "icons");
+  assert.equal(pinLayout(320 - 140 - 20, 1, true), "stack");
+  assert.equal(pinLayout(540 - 120, 4, false), "labels");
+});
+
+function setup() {
+  const pins = createPinPolicy();
+  const actions = [];
+  const right = {
+    getState: () => ({
+      show: (ref, pin) => actions.push(["show", ref, pin]),
+      close: (ref) => actions.push(["close", ref]),
+    }),
+  };
+  let ctx;
+  const api = { current: () => ctx, locale: () => "en" };
+  const panels = { count: () => 0, observe: () => false };
+  for (const key of ["suspend", "destroy", "render", "track"])
+    panels[key] = (...args) => actions.push([key, ...args]);
+  const state = createSurfaceState(api, { pins, right }, panels);
+  const first = { environmentId: "env", id: "a" }, second = { environmentId: "env", id: "b" };
+  const draft = { id: "blank", draftId: "123" };
+  const groups = [[first, [{ id: "1" }, draft]], [second, [{ id: "2" }]]];
+  function visit(id, rows = groups) {
+    const pair = rows.find(([, chats]) => chats.some((t) => t.id === id));
+    ctx = pair ? {
+      agent: pair[0], thread: pair[1].find((t) => t.id === id), environmentId: pair[0].environmentId,
+    } : null;
+    state.sync(ctx, rows);
+  }
+  const mount = (obscuresChat = false) => state.mount({
+    ...state.get(), node: "host", obscuresChat,
+  });
+  visit("1");
+  return { actions, pins, state, mount, visit, panels };
+}
+
+test("task counts and unread memory indicators update independently while another surface is active", () => {
+  const { state, panels, visit } = setup();
+  const changes = [];
+  state.subscribe(() => changes.push(state.get()));
+  let unread = true;
+  panels.count = () => 3;
+  panels.observe = (ctx) => !!ctx && ctx.agent.id === "a" && unread;
+  visit("1");
+  assert.equal(state.get().count, 3);
+  assert.equal(state.get().unread, true);
+  visit("1");
+  assert.equal(changes.length, 1);
+  unread = false;
+  visit("1");
+  assert.equal(changes.length, 2);
+  assert.equal(state.get().count, 3);
+  assert.equal(state.get().unread, false);
+  unread = true;
+  visit("2");
+  assert.equal(state.get().unread, false);
+  visit("ordinary");
+  assert.equal(state.get(), null);
+});
+
+test("a pin is local to its chat, including drafts. Ordinary threads have no pins", () => {
+  const { actions, pins, state, visit } = setup();
+  assert.equal(state.get().kind, "tasks");
+  state.show("memory");
+  assert.deepEqual(actions.pop(), ["show", { environmentId: "env", threadId: "1" }, true]);
+  visit("blank");
+  assert.equal(state.get().kind, "tasks");
+  assert.ok(pins.keys.has("env:blank"));
+  state.show("memory", null, "env:1");
+  assert.equal(state.get().kind, "tasks");
+  visit("ordinary");
+  assert.equal(state.get(), null);
+  assert.equal(actions.at(-1)[0], "destroy");
+  visit("1");
+  assert.equal(state.get().kind, "memory");
+  visit("1", []);
+  assert.equal(pins.keys.size, 0);
+  visit("1");
+  assert.equal(state.get().kind, "tasks");
+});
+
+test("switching the native surface suspends the page without destroying it", () => {
+  const { state, mount, actions, visit } = setup();
+  let renders = 0;
+  const stop = state.subscribe(() => renders++);
+  const cleanup = mount();
+  visit("1");
+  assert.equal(renders, 0);
+  cleanup();
+  assert.deepEqual(actions.pop(), ["suspend"]);
+  state.show("memory");
+  mount();
+  assert.deepEqual(actions.pop(), ["render", "host", "memory"]);
+  stop();
+  visit("2");
+  assert.equal(renders, 1);
+});
+
+test("a bookmark waits for the dock, is consumed once and cannot leak into another chat", () => {
+  const { state, mount, actions, visit } = setup();
+  const message = { id: "reply" };
+  state.show("tasks", message);
+  const cleanup = mount();
+  assert.deepEqual(actions.at(-1), ["track", message]);
+  cleanup();
+  mount()();
+  state.show("tasks", { id: "late" });
+  visit("2");
+  mount();
+  assert.deepEqual(actions.filter(([key]) => key === "track"), [["track", message]]);
+});
+
+test("editing hands off to Files without hiding it. References only dismiss an obscuring sheet", () => {
+  const { state, actions, mount } = setup();
+  state.show("memory");
+  state.show("instructions");
+  const cleanup = mount();
+  assert.equal(state.get().kind, "instructions");
+  actions.length = 0;
+  state.close("edit");
+  assert.equal(state.get().kind, "memory");
+  assert.deepEqual(actions, []);
+  cleanup();
+  const inline = mount();
+  state.close("chat");
+  inline();
+  mount(true);
+  state.close("chat");
+  assert.deepEqual(actions.filter(([key]) => key === "close"),
+    [["close", { environmentId: "env", threadId: "1" }]]);
+});
+
+test("panel build hooks fail closed on unrecognized or already patched assets", () => {
+  assert.throws(() => patchTabs("no app import"), /panel entry/);
+  assert.throws(() => patchTabs('import{a}from"./main-a.js";'), /panel tooltip/);
+  assert.throws(() => patchStore("missing"), /panel state transition/);
+  assert.throws(() => patchStore("myT3Pins"), /Already patched/);
+  assert.throws(() => patchTabs("myT3Agents"), /Already patched/);
+});

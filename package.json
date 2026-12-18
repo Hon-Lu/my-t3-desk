@@ -3,6 +3,6 @@
   "private": true,
   "scripts": {
     "build": "node scripts/build.cjs",
-    "test": "node --test scripts/render-theme.test.cjs scripts/composer-usage.test.cjs"
+    "test": "node --test scripts/render-theme.test.cjs scripts/composer-usage.test.cjs scripts/agents*.test.cjs"
   }
 }

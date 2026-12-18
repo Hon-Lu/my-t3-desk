@@ -60,6 +60,13 @@ test("keep the trigger in an empty draft and use the model picker's account", ()
   const ready = active.props.renderComposerSummary([group([five, 25], [week, 70])], false, true);
   assert.equal(ready.children[0].props["aria-label"], "5h 25% left");
   assert.equal(ready.children[1].children[2].type, "usage");
+  globalThis.document = {documentElement:{lang:"zh"}};
+  try {
+    const chinese = active.props.renderComposerSummary([group([five, 25])], false, true);
+    assert.equal(chinese.children[0].props["aria-label"], "5h 剩余 25%");
+  } finally {
+    delete globalThis.document;
+  }
 });
 
 // Exercise the bridge with local names different from the installed nightly.

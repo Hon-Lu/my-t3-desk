@@ -1,0 +1,332 @@
+/* Agents extend the stock sidebar and native right panel. */
+.mta-rail,
+.mta-host {
+  font: inherit;
+  color: var(--foreground);
+  line-height: 1.45;
+  -webkit-app-region: no-drag;
+}
+.mta-rail {
+  position: relative;
+  overflow: auto;
+  flex: none;
+  max-height: min(42dvh, 520px);
+  padding: 0 calc(var(--sidebar-content-inset, 0.5rem) + 0.125rem) 7px;
+  scrollbar-width: thin;
+  border-bottom: 1px solid var(--sidebar-border, var(--border));
+  font-size: 14px;
+}
+.mta-btn {
+  font: inherit;
+  color: inherit;
+  background: none;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  gap: 7px;
+  min-width: 0;
+  outline: none;
+  border: 0;
+  padding: 0;
+  border-radius: 8px;
+  line-height: 1.42;
+  text-align: left;
+}
+.mta-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.mta-btn:hover,
+.mta-btn[aria-haspopup="menu"][aria-expanded="true"],
+.mta-btn:focus-visible {
+  background: var(--sidebar-row-hover, var(--accent));
+  color: var(--foreground);
+}
+.mta-btn:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.mta-i {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.mta-i-more {
+  stroke-width: 3.6;
+  width: 19px;
+  height: 19px;
+}
+.mta-i-claude {
+  color: #dd845e;
+  stroke-width: 2.8;
+}
+.mta-i-codex {
+  color: var(--secondary-label, var(--foreground));
+  stroke-width: 1.9;
+}
+.mta-clip {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+.mta-cap,
+.mta-head {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.mta-cap,
+.mta-head {
+  position: relative;
+}
+.mta-toggle,
+.mta-agent {
+  user-select: none;
+}
+.mta-cap .mta-small,
+.mta-head .mta-small {
+  position: absolute;
+  right: 24px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+.mta-agent {
+  width: 100%;
+  gap: 10px;
+  padding: 7px 8px;
+}
+.mta-chevron {
+  width: 0.75rem;
+  height: 0.75rem;
+  stroke-width: 2;
+}
+.mta-agent .mta-chevron {
+  color: var(--sidebar-muted-foreground);
+}
+.mta-small,
+.mta-chat-options {
+  color: var(--muted-foreground);
+  justify-content: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+}
+.mta-small:has(.mta-i-plus) .mta-i {
+  width: 18px;
+  height: 18px;
+}
+.mta-caption {
+  flex: 1;
+  min-width: 0;
+  padding-right: 28px;
+}
+.mta-caption strong {
+  font-size: 14px;
+  font-weight: 560;
+}
+.mta-caption small {
+  display: block;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.mta-chats {
+  position: relative;
+  margin: 2px 0 6px;
+}
+.mta-chats:before {
+  content: "";
+  position: absolute;
+  left: 20px;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--border);
+  pointer-events: none;
+}
+.mta-chat-row {
+  position: relative;
+  margin-block: 1px;
+}
+.mta-chat {
+  width: 100%;
+  font-size: 13.5px;
+  padding: 6px 8px 6px 29px;
+  height: 33px;
+  gap: 7px;
+}
+.mta-chat .mta-i {
+  width: 15px;
+  height: 15px;
+}
+.mta-chat[aria-current="page"] {
+  background: var(--sidebar-row-selected, var(--accent));
+  color: var(--foreground);
+}
+.mta-chat small {
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+.mta-chat .mta-main {
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  line-height: 16px;
+  padding: 0 5px;
+  font-size: 11px;
+}
+.mta-state {
+  color: #39ac86;
+}
+.mta-chat-options {
+  position: absolute;
+  right: 2px;
+  top: 2px;
+  opacity: 0;
+}
+.mta-chat-row:is(:hover, :focus-within) .mta-chat-options,
+.mta-chat-options[aria-expanded="true"] {
+  opacity: 1;
+  background: var(--sidebar-row-hover, var(--accent));
+}
+.mta-chat-row:has(.mta-chat-options):is(:hover, :focus-within) .mta-when {
+  visibility: hidden;
+}
+/* Pinned pages are outside the sortable strip and the native close menu. */
+.mta-pins,
+.mta-pin,
+.mta-reader-tab,
+.mta-reader-tab button {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 0.25rem;
+  -webkit-app-region: no-drag;
+}
+.mta-pins button {
+  cursor: pointer;
+}
+.mta-pin,
+.mta-reader-tab {
+  height: 1.5rem;
+  padding: 0 0.5rem 0 0.375rem;
+}
+.mta-pins .mta-i {
+  width: 0.875rem;
+  height: 0.875rem;
+}
+.mta-pin { position: relative; }
+.mta-pin-unread {
+  width: 0.375rem;
+  height: 0.375rem;
+  border-radius: 50%;
+  background: var(--success-foreground, var(--ring));
+}
+.mta-pin small {
+  color: var(--muted-foreground);
+  font-size: 0.6875rem;
+}
+.mta-pins button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.mta-reader-tab {
+  padding-right: 0.1875rem;
+}
+.mta-reader-tab button {
+  padding: 0.125rem;
+  border-radius: 0.25rem;
+}
+.mta-reader-tab button:hover {
+  background: var(--background);
+}
+.mta-pins:not([data-layout="labels"]) .mta-pin {
+  justify-content: center;
+  width: 1.625rem;
+  padding: 0;
+}
+.mta-pins:not([data-layout="labels"]) span {
+  display: none;
+}
+.mta-pins:not([data-layout="labels"]) .mta-pin-unread {
+  position: absolute;
+  top: 0.125rem;
+  right: 0.125rem;
+  box-shadow: 0 0 0 1px var(--background);
+}
+.mta-pins:not([data-layout="labels"]) .mta-pin small {
+  position: absolute;
+  right: -0.125rem;
+  top: -0.125rem;
+  display: grid;
+  place-content: center;
+  min-width: 0.75rem;
+  height: 0.75rem;
+  padding: 0 0.125rem;
+  border-radius: 999px;
+  background: var(--foreground);
+  color: var(--background);
+  font-size: 0;
+  line-height: 0;
+}
+.mta-pins:not([data-layout="labels"]) .mta-pin small::after {
+  content: attr(data-compact);
+  font-size: 0.5625rem;
+  font-weight: 600;
+}
+/* Only wrap when the native titlebar or sheet controls would crowd out
+   the tab scroller. The native drag region and window controls stay put. */
+[data-right-panel-tabbar]:has(> .mta-pins[data-layout="stack"]) {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  grid-template-rows: var(--workspace-topbar-height) 1.875rem;
+  height: auto;
+  row-gap: 0;
+  padding-bottom: 0.25rem;
+}
+.mta-pins[data-layout="stack"] + div {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+.mta-host {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+@media (max-width: 600px) {
+  .mta-chat-options {
+    opacity: 1;
+  }
+  .mta-chat-row:has(.mta-chat-options) .mta-when {
+    visibility: hidden;
+  }
+}
+
+.mta-bookmark {
+  padding: 4px;
+  color: var(--muted-foreground);
+  border-radius: 6px;
+}
+.mta-bookmark:hover {
+  background: var(--accent);
+  color: var(--foreground);
+}
+.mta-bookmark .mta-i {
+  width: 14px;
+  height: 14px;
+}
+.mta-rail[hidden],
+li[data-mta-duplicate],
+ul:not(:has(> li:not([data-mta-duplicate]) [data-sidebar-row^="draft:"]))
+  > [data-testid="sidebar-draft-divider"] {
+  display: none;
+}

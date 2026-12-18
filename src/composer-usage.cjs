@@ -46,7 +46,12 @@ function createComposerUsage(React, Popover, Trigger, Popup, Usage, Context, pic
     function renderSummary(groups, showUsed, hasLimits) {
       const empty = !hasLimits && !context;
       const limit = pickLimit(groups);
-      const label = [
+      const zh = /^zh(?:-(?:CN|Hans|SG))?$/i.test(globalThis.document?.documentElement.lang);
+      const label = zh ? [
+        context && (percent === null ? "上下文" : "上下文已使用 " + percent + "%"),
+        limit ? limit.label + (showUsed ? " 已使用 " : " 剩余 ") + limit.displayed + "%"
+          : hasLimits && "用量限制",
+      ].filter(Boolean).join(" · ") || "暂无用量数据" : [
         context && (percent === null ? "Context" : "Context " + percent + "% used"),
         limit ? limit.label + " " + limit.displayed + (showUsed ? "% used" : "% left")
           : hasLimits && "Usage limits",

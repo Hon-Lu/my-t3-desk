@@ -4,10 +4,11 @@ const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 
 const { prepareComposerUsage } = require("./composer-usage.cjs");
+const { prepareAgents } = require("./agents.cjs");
 const { preparePreview } = require("./render-theme.cjs");
 
 const root = path.resolve(__dirname, "..");
-const output = path.join(root, "dist");
+const output = process.env.MY_T3_OUTPUT ? path.resolve(process.env.MY_T3_OUTPUT) : path.join(root, "dist");
 
 // Electron's filesystem can read the installed client directly from server.asar.
 function installedClient() {
@@ -43,10 +44,11 @@ if (!html.includes("<head>") || !html.includes("</head>") || !html.includes("t3c
   throw new Error("Expected an unmodified T3 Code web build.");
 }
 
-// Validate both client hooks before touching the active desktop frontend.
+// Validate all client hooks before touching the active desktop frontend.
 const css = fs.readFileSync(path.join(root, "src", "codex.css"), "utf8");
+const agents = prepareAgents(source);
 const patches = new Map(
-  [preparePreview(source, css), prepareComposerUsage(source)].map(({ name, js }) => [name, js]),
+  [preparePreview(source, css), prepareComposerUsage(source), ...agents.patches].map(({ name, js }) => [name, js]),
 );
 
 // Electron supports reading individual ASAR files but not recursive fs.cpSync.
@@ -59,7 +61,7 @@ for (const name of fs.readdirSync(source, { recursive: true })) {
   else fs.writeFileSync(to, patches.get(name) ?? fs.readFileSync(from));
 }
 
-fs.writeFileSync(path.join(output, "codex.css"), css);
+fs.writeFileSync(path.join(output, "codex.css"), css + "\n" + agents.css);
 // Desktop reloads on index.html changes, so publish it last.
 const newline = html.includes("\r\n") ? "\r\n" : "\n";
 const link = '<link rel="stylesheet" href="/codex.css" />';

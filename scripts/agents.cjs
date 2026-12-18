@@ -1,0 +1,201 @@
+const fs = require("node:fs");
+const path = require("node:path");
+const { patchNavigation } = require("./agents-navigation.cjs");
+const { patchStore, patchTabs } = require("./agents-surfaces.cjs");
+
+// T3 has no sidebar extension API. Bind the existing React and Effect stores at
+// build time, using the same actions as its sidebar, File menu and composer.
+// Never expose the store, command runner or project contents on window.
+function one(js, re, what) {
+  const matches = [...js.matchAll(re)];
+  if (matches.length !== 1) throw new Error("Unsupported T3 Agents build: " + what);
+  return matches[0];
+}
+
+// Match the sidebar's own handlers, including permission and confirmation
+// settings. Fail the build if an upstream change makes a binding ambiguous.
+function sidebarActions(js, drafts) {
+  const [, archive, remove] = one(
+    js,
+    /reorderActiveThread:[\w$]+,markThreadUnread:[\w$]+,archiveThread:([\w$]+),deleteThread:([\w$]+)\}=[\w$]+\(\)/g,
+    "thread actions"
+  );
+  const [, local, store, , , discard] = one(
+    js,
+    /let [\w$]+=([\w$]+)\(\),[\w$]+=([\w$]+)\.getState\(\)\.getDraftSession\([\w$]+\);[^;]{1,140}promotedTo[\s\S]{1,1200}?case\x60discard\x60:\{let ([\w$]+)=\2\.getState\(\)\.getDraftSession\(([\w$]+)\);\3&&!\3\.promotedTo&&([\w$]+)\(\4\)/g,
+    "draft actions"
+  );
+  if (store !== drafts) throw new Error("T3 draft store mismatch.");
+  const [, scope, operate, canArchive] = one(
+    js,
+    /canOperate:([\w$]+)\([\w$]+\.environmentId,([\w$]+)\),canTriage:[^;]{1,440}?isRunning:!([\w$]+)\([\w$]+\.runtime\),hasCompletedRun:/g,
+    "thread permissions"
+  );
+  const [, confirmArchive, archiveCall, confirmDelete, deleteCall] = one(
+    js,
+    /case\x60archive\x60:\{if\(([\w$]+)\)\{[^;]{1,300}?\.dialogs\.confirm\([\s\S]{1,350}?await ([\w$]+)\([\w$]+,\{onArchived:[\s\S]{1,650}?case\x60delete\x60:\{if\(([\w$]+)\)\{[^;]{1,300}?\.dialogs\.confirm\([\s\S]{1,550}?await ([\w$]+)\([\w$]+\);/g,
+    "thread confirmations"
+  );
+  if (archive !== archiveCall || remove !== deleteCall) throw new Error("T3 thread action mismatch.");
+  return {
+    bindings: `archiveThread:${archive},deleteThread:${remove},confirmArchive:${confirmArchive},confirmDelete:${confirmDelete}`,
+    deps: {
+      readLocalApi: local,
+      discardDraft: discard,
+      canArchive,
+      canOperate: `env=>${scope}(env,${operate})`,
+    },
+  };
+}
+
+function patchMain(js, bundle, defaults = {}) {
+  if (js.includes("myT3Agents")) throw new Error("Already patched Agents.");
+  const [, query, registry, files] = one(
+    js,
+    /await ([\w$]+)\(([\w$]+),([\w$]+)\.readFile\(\{environmentId:[^;]{1,220}?label:\x60Read file to copy\x60/g,
+    "file query"
+  );
+  js = patchNavigation(js);
+  const [, storeFile] = one(js, /from"(\.\/PierreEntryIcon-[\w-]+\.js)";/g, "panel store");
+  const [, command, writer, fileApi] = one(
+    js,
+    /await ([\w$]+)\(([\w$]+),([\w$]+)\.writeFile,\{environmentId:[^;]{1,270}?label:\x60Copy file to machine\x60/g,
+    "project command"
+  );
+  if (writer !== registry || fileApi !== files) throw new Error("T3 project registry mismatch.");
+  const [, projectAtoms, shells] = one(
+    js,
+    /new Set\(\[\.\.\.[\w$]+\(([\w$]+)\.projectsAtom\)\.map\([^)]*\),\.\.\.[\w$]+\(([\w$]+)\.threadShellsAtom\)/g,
+    "shell atoms"
+  );
+  const [, detail] = one(js, /:([\w$]+)\.quietThreadAtom\([\w$]+\),[\w$]+\[0\]=/g, "thread detail");
+  const [, right] = one(
+    js,
+    /([\w$]+)\.getState\(\)\.openFile\([\w$]+\.threadRef,[\w$]+\.path,[\w$]+\.lineNumber\)/g,
+    "Files"
+  );
+  const [, toastManager] = one(
+    js,
+    /([\w$]+)\.add\(\{type:\x60error\x60,title:[\w$]+,description:[^;]{1,190}?\x60Copy trace ID\x60/g,
+    "toast manager"
+  );
+  const [, shell] = one(js, /\(([\w$]+)\.openInEditor,\x60open in editor\x60\)/g, "file manager");
+  const [, present] = one(
+    js,
+    /\(([\w$]+)\.providersByEnvironmentAtom\),[\w$]+=[\w$]+\(\[\.\.\.[\w$]+\(\1\.serverConfigsAtom\)/g,
+    "provider registry"
+  );
+
+  const sidebar = one(
+    js,
+    /\{projects:([\w$]+),serverConfigs:([\w$]+),projectGroups:[^}]{1,230}?providerEntriesByEnvironment:[^}]{1,210}?\}=[\w$]+\(\),[\w$]+=[\w$]+\(\),([\w$]+)=[\w$]+\(\),\{isMobile:[\w$]+,setOpenMobile:([\w$]+)\}/g,
+    "Sidebar lookups"
+  );
+  const section = js.slice(sidebar.index, sidebar.index + 6400);
+  const [, start, env, target] = one(
+    section,
+    /\{handleNewThread:([\w$]+)\}=[\w$]+,([\w$]+)=[\w$]+\(\),.{1,165}?,([\w$]+)=[\w$]+\(\)\.shownTarget/g,
+    "new chat action"
+  );
+  const hook = one(
+    section,
+    /let [\w$]+=([\w$]+)\([\w$]+\),[\w$]+=[\w$]+\(\),[\w$]+=\(0,([\w$]+)\.useRef\)\([\w$]+\)/g,
+    "sidebar render"
+  );
+  const [, , react] = hook;
+  const actions = sidebarActions(js.slice(sidebar.index, sidebar.index + 60000), hook[1]);
+  const binding = `(0,${react}.useLayoutEffect)(()=>{myT3Agents.connect({environmentId:${env},target:${target},router:${sidebar[3]},start:${start},mobile:${sidebar[4]},${actions.bindings}})});`;
+  const at = sidebar.index + hook.index;
+  const deps = {
+    React: react,
+    toastManager,
+    navigation: "myT3Navigation",
+    pins: "myT3Pins",
+    registry,
+    query,
+    command,
+    files,
+    projectAtoms,
+    shells,
+    detail,
+    right,
+    shell,
+    present,
+    drafts: hook[1],
+    ...actions.deps,
+  };
+  const names = Object.entries(deps)
+    .map(([k, v]) => k + ":" + v)
+    .join(",");
+  return (
+    'import{myT3Pins}from"' + storeFile + '";\n' +
+    js.slice(0, at) +
+    binding +
+    js.slice(at) +
+    "\nconst myT3Agents=(" +
+    bundle +
+    ")({" +
+    names +
+    ",defaults:" +
+    JSON.stringify(defaults) +
+    "});\nexport {myT3Agents};\n"
+  );
+}
+
+// A normal New Thread can reuse the project's blank draft. Agent chats need
+// independent drafts, including two unsent ones, with the native runtime mode.
+function patchDraft(js) {
+  const target = one(
+    js,
+    /,([\w$]+)=([\w$]+\?[\w$]+\([\w$]+,[\w$]+\):[\w$]+\([\w$]+\)),[\w$]+=([\w$]+)\?\.branch!==void 0,[\w$]+=\3\?\.worktreePath!==void 0,[\w$]+=\3\?\.envMode!==void 0/g,
+    "new draft key"
+  );
+  const at = target.index + target[1].length + 2;
+  return (
+    js.slice(0, at) + target[3] + "?.myT3AgentKey??(" + target[2] + ")" + js.slice(at + target[2].length)
+  );
+}
+
+function prepareAgents(source) {
+  const dir = path.join(__dirname, "..", "src", "agents");
+  const read = (name) => fs.readFileSync(path.join(dir, name), "utf8");
+  const modules = ["locale", "data", "setup", "memory", "panels", "surfaces", "app"].map(
+    (name) =>
+      "const " +
+      name +
+      "=(()=>{const module={exports:{}};\n" +
+      read(name + ".cjs") +
+      "\nreturn module.exports})();"
+  );
+  const bundle =
+    "native=>{\n" +
+    modules.join("\n") +
+    "\nreturn app.install(native,{...locale,...data,...setup,...memory,...panels,...surfaces})}";
+  const assets = fs.readdirSync(path.join(source, "assets"));
+  // Use the same driver fallback as getDefaultProviderInstanceModel while
+  // an enabled provider is still loading its model catalog.
+  const owner = assets.filter((f) => /^ownerWindow-[\w-]+\.js$/.test(f));
+  if (owner.length !== 1) throw new Error("Expected T3's shared provider catalog.");
+  const [, codex, claude] = one(
+    fs.readFileSync(path.join(source, "assets", owner[0]), "utf8"),
+    /=\x60(gpt-[\w.-]+)\x60,.{0,240}?=\{\[[\w$]+\]:[\w$]+,\[[\w$]+\]:\x60(claude-[\w.-]+)\x60,\[[\w$]+\]:\x60auto\x60/g,
+    "provider defaults"
+  );
+  const patches = [
+    ["main", patchMain],
+    ["sourceControlAppAccessToast", patchDraft],
+    ["PierreEntryIcon", patchStore],
+    ["RightPanelTabs", patchTabs],
+  ].map(([prefix, patch]) => {
+    const files = assets.filter((f) => new RegExp("^" + prefix + "-[\\w-]+\\.js$").test(f));
+    if (files.length !== 1) throw new Error("Expected exactly one T3 " + prefix + " asset.");
+    const name = path.join("assets", files[0]);
+    return {
+      name,
+      js: patch(fs.readFileSync(path.join(source, name), "utf8"), bundle, { codex, claude }),
+    };
+  });
+  return { patches, css: ["app.css", "setup.css", "panels.css"].map(read).join("\n") };
+}
+
+module.exports = { prepareAgents, patchDraft, patchMain, sidebarActions };
