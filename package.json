@@ -1,0 +1,8 @@
+{
+  "name": "my-t3-frontend",
+  "private": true,
+  "scripts": {
+    "build": "node scripts/build.cjs",
+    "test": "node --test scripts/render-theme.test.cjs"
+  }
+}

@@ -1,0 +1,290 @@
+/* T3 removes data-theme-id for its default System, Light and Dark palettes.
+   Keep custom themes and the editor preview in control whenever an ID is set. */
+html:root:not([data-theme-id]),
+html:root:not([data-theme-id]) [data-app-sidebar] {
+  --surface-grain: none;
+  --background: #ffffff;
+  --foreground: #1a1c1f;
+  --card: #ffffff;
+  --popover: #ffffff;
+  --surface-raised: #ffffff;
+  --secondary: #f4f4f4;
+  --muted: #f6f6f6;
+  --muted-foreground: #64666a;
+  --placeholder: #707174;
+  --secondary-label: #5d5e60;
+  --icon-muted: var(--muted-foreground);
+  --accent: rgb(26 28 31 / 6%);
+  --border: rgb(26 28 31 / 8%);
+  --input: rgb(26 28 31 / 12%);
+
+  --sidebar: #f6f6f6;
+  --sidebar-control-surface: #ededed;
+  --sidebar-row-hover: #ebebeb;
+  --sidebar-row-selected: #e6e6e6;
+  --sidebar-row-active: #e2e2e2;
+  --sidebar-stage-fade: var(--sidebar);
+  --sidebar-border: var(--border);
+  --sidebar-foreground: var(--foreground);
+  --sidebar-muted-foreground: var(--muted-foreground);
+
+  --card-foreground: var(--foreground);
+  --popover-foreground: var(--foreground);
+  --secondary-foreground: var(--foreground);
+  --accent-foreground: var(--foreground);
+  --primary: var(--foreground);
+  --primary-foreground: var(--background);
+  --message-surface: #f4f4f4;
+  --message-action-hover: #414141;
+  --code-background: #f6f6f6;
+  --terminal-cursor: var(--foreground);
+  --terminal-selection-background: #d9ebff;
+
+  --ring: #339cff;
+  --info: #339cff;
+  --info-foreground: #0169cc;
+  --update: var(--info);
+  --update-foreground: var(--info-foreground);
+  --success: #00a240;
+  --success-foreground: #00692a;
+  --warning: #e25507;
+  --warning-foreground: #b9480d;
+  --error: #e02e2a;
+  --error-foreground: #ba2623;
+
+  /* Light chart labels sit on the colored slices in Mermaid. */
+  --chart-1: #0169cc;
+  --chart-2: #8046d9;
+  --chart-3: #008635;
+  --chart-4: #916f00;
+  --chart-5: #b9480d;
+  --chart-6: #e02e2a;
+}
+
+/* T3 paints the composer glass over the canvas at 80% opacity. */
+html:root.dark:not([data-theme-id]),
+html:root.dark:not([data-theme-id]) [data-app-sidebar] {
+  --background: #181818;
+  --foreground: #ffffff;
+  --card: #242424;
+  --popover: #303030;
+  --surface-raised: #3b3b3c;
+  --secondary: #242424;
+  --muted: #212121;
+  --muted-foreground: #a3a3a3;
+  --placeholder: #9e9e9e;
+  --secondary-label: #bcbcbc;
+  --accent: rgb(255 255 255 / 8%);
+  --border: rgb(255 255 255 / 8.4%);
+  --input: rgb(255 255 255 / 15.6%);
+
+  --sidebar: #141414;
+  --sidebar-control-surface: #212121;
+  --sidebar-row-hover: #262626;
+  --sidebar-row-selected: #2b2b2b;
+  --sidebar-row-active: #303030;
+
+  --message-surface: #2e2e2e;
+  --message-action-hover: #dfdfdf;
+  --code-background: #232323;
+  --inline-code-tint: 10.5%;
+  --attachment-tint: 6%;
+  --terminal-selection-background: #274768;
+
+  --info-foreground: #83c3ff;
+  --success: #40c977;
+  --success-foreground: #40c977;
+  --warning: #ff8549;
+  --warning-foreground: #ff9e6c;
+  --error: #fa423e;
+  --error-foreground: #ff8583;
+
+  --chart-1: #339cff;
+  --chart-2: #ad7bf9;
+  --chart-3: #40c977;
+  --chart-4: #ffd240;
+  --chart-5: #ff8549;
+  --chart-6: #ff6764;
+}
+
+/* Nightly paints its own sky behind the wordmark and send arrow. */
+html:root:not([data-theme-id]) :is(.sidebar-stage-backdrop, button [data-stage-art]) {
+  visibility: hidden;
+}
+
+html:root:not([data-theme-id]) [data-app-sidebar] :has(> .sidebar-stage-backdrop),
+html:root:not([data-theme-id]) [data-sidebar-control] {
+  --color-white: var(--foreground);
+}
+
+html:root:not([data-theme-id]) button:has([data-stage-art]) {
+  background-color: var(--message-action);
+  color: var(--message-action-foreground);
+
+  &:enabled:hover {
+    background-color: var(--message-action-hover);
+  }
+
+  &:disabled {
+    background-color: var(--input);
+    color: var(--muted-foreground);
+    opacity: 1;
+  }
+}
+
+html:root:not([data-theme-id]) [data-app-sidebar] {
+  --background: var(--sidebar);
+  --card: var(--sidebar);
+}
+
+/* T3 writes explicit font choices as inline properties on <html>. */
+html:root:not([data-theme-id]) {
+  /* Let Chromium pick CJK glyphs by language, as in Codex Desktop. */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  body {
+    font-weight: 430;
+    color: var(--contrast-foreground, var(--foreground));
+  }
+
+  :is(.chat-markdown, .composer-tiptap) {
+    font-synthesis-weight: none;
+
+    :is(strong, b, h1, h2, h3, h4, h5, h6), li::marker {
+      font-weight: 600;
+    }
+
+    h1 { font-size: 1.5em; line-height: calc(4 / 3); }
+    h2 { font-size: 1.25em; line-height: 1.4; }
+    h3 { font-size: 1.125em; line-height: calc(14 / 9); }
+    h4 { font-size: 1em; line-height: 1.5; }
+    :is(h5, h6) { font-size: 1em; line-height: inherit; }
+    > :first-child { margin-top: 0; }
+    > :last-child { margin-bottom: 0; }
+
+    :not(pre) > code {
+      font-size: 0.92em;
+      line-height: 1;
+      border-radius: 6px;
+      padding: 1px 0.375rem;
+      background-color: color-mix(in srgb, currentColor var(--inline-code-tint, 8%), transparent);
+    }
+
+    blockquote {
+      border-inline-start: 3px solid color-mix(in srgb, var(--foreground) 24%, transparent);
+      color: var(--contrast-foreground);
+      padding-inline-start: 1.25em;
+      line-height: 1.5;
+    }
+  }
+
+  .chat-markdown {
+    line-height: 1.625;
+
+    /* One spacing unit is a quarter of the body size, independent of heading size. */
+    --prose-space: calc(var(--text-sm) / 4);
+
+    h1 { margin-block: var(--text-sm) calc(2 * var(--prose-space)); }
+    :is(h2, h3) { margin-block: var(--text-sm) var(--prose-space); }
+    h4 { margin-block: var(--text-sm) 0; }
+    :is(h5, h6) { margin-block: 0; }
+
+    > p { margin-block: calc(2 * var(--prose-space)) var(--prose-space); }
+    > p + p { margin-block-start: 1em; }
+    > :is(h1, h2, h3, h4) + p { margin-block-start: 0; }
+    > p + :is(ul, ol), li + li:not(.task-list-item) { margin-block-start: 0; }
+    &.user-message-markdown > p { margin-block: 0; }
+    :is(li, blockquote) > p { margin-block: 0; }
+    li > p + p { margin-block-start: 1em; }
+
+    table {
+      font-size: 0.875em;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.75;
+    }
+
+    td {
+      padding-block: 0.625rem;
+      border-color: var(--contrast-border);
+    }
+
+    th {
+      padding-block: 0.25em;
+      border-color: var(--contrast-border);
+      font-weight: 600;
+      color: var(--contrast-foreground);
+    }
+  }
+
+  /* The placeholder and editor overlap in the same grid cell. */
+  :is(.composer-tiptap, [data-chat-composer-form] .text-placeholder) {
+    font-family: var(--font-composer, var(--font-sans));
+    font-weight: 430;
+    line-height: calc(20 / 14);
+  }
+
+  .composer-tiptap {
+    color: var(--contrast-foreground);
+    caret-color: currentColor;
+    /* Keep T3's word-spacing workaround for Chromium while typing. */
+    font-variant-ligatures: none;
+
+    /* Inline attachment names share the code tint. Keep Tiptap's selection wrapper intact. */
+    .node-composer-context-reference [data-slot="context-chip"]:has(
+      > :is(.lucide-image, .lucide-paperclip, .lucide-film)
+    ) {
+      background-color: color-mix(in srgb, currentColor var(--attachment-tint, 9%), transparent);
+      border-radius: 0.35em;
+      padding-inline: 0.4em;
+      line-height: inherit;
+    }
+  }
+
+  &:not([data-diff-color-scheme="blue-orange"]) {
+    --diff-addition-foreground: var(--success-foreground);
+    --diff-deletion-foreground: var(--error-foreground);
+    --diffs-addition-color-override: var(--success);
+    --diffs-deletion-color-override: var(--error);
+  }
+
+  .pele {
+    --pele-accent: var(--chart-1);
+    --pele-surface-alt: var(--card);
+    --pele-series-1: var(--chart-1);
+    --pele-series-2: var(--chart-2);
+    --pele-series-3: var(--chart-3);
+    --pele-series-4: var(--chart-4);
+    --pele-series-5: var(--chart-5);
+    --pele-series-6: var(--chart-6);
+  }
+}
+
+html:root:not([data-theme-id]) #boot-shell {
+  background: var(--background);
+  color: var(--foreground);
+  --boot-accent: var(--info);
+}
+
+html:root:not([data-theme-id]) :is(.chat-markdown, .composer-tiptap) .chat-markdown-codeblock {
+  background-color: var(--code-background);
+  border-color: var(--contrast-border);
+  color: var(--code-foreground);
+}
+
+html:root:not([data-theme-id]) .chat-markdown:not(.user-message-markdown) {
+  color: var(--contrast-foreground);
+}
+
+html:root.dark:not([data-theme-id]) .chat-markdown {
+  a { --info-foreground: var(--info); }
+  th { border-color: var(--contrast-input); }
+  td { border-color: color-mix(in srgb, var(--contrast-border) 50%, transparent); }
+}
+
+/* Keep Shiki hues and plain text intact. Lift dim punctuation and soften neon tokens. */
+@media (forced-colors: none) {
+  html:root.dark:not([data-theme-id]) :is(.chat-markdown, .composer-tiptap) .chat-markdown-shiki code span[style] {
+    -webkit-text-fill-color: oklch(from currentColor max(l, 0.71) min(c, 0.13) h);
+  }
+}
