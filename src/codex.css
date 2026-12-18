@@ -288,3 +288,32 @@ html:root.dark:not([data-theme-id]) .chat-markdown {
     -webkit-text-fill-color: oklch(from currentColor max(l, 0.71) min(c, 0.13) h);
   }
 }
+
+/* Context and the active quota sit immediately before T3's model picker. */
+.composer-usage {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.4rem;
+  height: 2rem;
+  padding-inline: 0.375rem;
+  border-radius: 0.5rem;
+  color: var(--contrast-muted-foreground);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+
+  svg { width: 0.8125rem; height: 0.8125rem; }
+  :where(.composer-usage-limit) span { color: var(--contrast-foreground); }
+  [data-tone="warning"] { color: var(--warning-foreground); }
+  [data-tone="error"] { color: var(--error-foreground); }
+
+  &:is(:hover, [data-popup-open]) {
+    background-color: var(--contrast-accent);
+    color: var(--contrast-foreground);
+  }
+
+  &:focus-visible { outline: 2px solid var(--contrast-ring); }
+}

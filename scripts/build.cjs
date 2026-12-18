@@ -1,7 +1,9 @@
+const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 
+const { prepareComposerUsage } = require("./composer-usage.cjs");
 const { preparePreview } = require("./render-theme.cjs");
 
 const root = path.resolve(__dirname, "..");
@@ -36,13 +38,16 @@ if (source === output || source.startsWith(output + path.sep) || output.startsWi
   throw new Error("The source and output folders must be separate.");
 }
 const html = fs.readFileSync(path.join(source, "index.html"), "utf8");
-if (!html.includes("</head>") || !html.includes("t3code:theme") || html.includes("/codex.css")) {
+if (!html.includes("<head>") || !html.includes("</head>") || !html.includes("t3code:theme") ||
+    html.includes("/codex.css") || html.includes('type="importmap"')) {
   throw new Error("Expected an unmodified T3 Code web build.");
 }
 
-// Validate the preview bridge before touching the active desktop frontend.
+// Validate both client hooks before touching the active desktop frontend.
 const css = fs.readFileSync(path.join(root, "src", "codex.css"), "utf8");
-const preview = preparePreview(source, css);
+const patches = new Map(
+  [preparePreview(source, css), prepareComposerUsage(source)].map(({ name, js }) => [name, js]),
+);
 
 // Electron supports reading individual ASAR files but not recursive fs.cpSync.
 fs.mkdirSync(output, { recursive: true });
@@ -51,13 +56,23 @@ for (const name of fs.readdirSync(source, { recursive: true })) {
   const from = path.join(source, name);
   const to = path.join(output, name);
   if (fs.statSync(from).isDirectory()) fs.mkdirSync(to, { recursive: true });
-  else fs.writeFileSync(to, name === preview.name ? preview.js : fs.readFileSync(from));
+  else fs.writeFileSync(to, patches.get(name) ?? fs.readFileSync(from));
 }
 
 fs.writeFileSync(path.join(output, "codex.css"), css);
 // Desktop reloads on index.html changes, so publish it last.
 const newline = html.includes("\r\n") ? "\r\n" : "\n";
 const link = '<link rel="stylesheet" href="/codex.css" />';
-const page = html.replace("</head>", "  " + link + newline + "  </head>");
+// Desktop enables code caching on its application protocol. The original Vite
+// filenames identify the upstream code, so give each patched module its own URL.
+const imports = {};
+for (const [name, js] of patches) {
+  const url = "/" + name.split(path.sep).join("/");
+  const version = createHash("sha256").update(js).digest("hex").slice(0, 16);
+  imports[url] = url + "?my-t3=" + version;
+}
+const map = '<script type="importmap">' + JSON.stringify({ imports }) + "</script>";
+const page = html.replace("<head>", "<head>" + newline + "    " + map)
+  .replace("</head>", "  " + link + newline + "  </head>");
 fs.writeFileSync(path.join(output, "index.html"), page);
 console.log("Custom frontend:", output);

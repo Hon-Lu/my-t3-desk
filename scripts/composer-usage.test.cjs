@@ -1,0 +1,98 @@
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const vm = require("node:vm");
+const { composerLimit, createComposerUsage } = require("../src/composer-usage.cjs");
+const { patchComposerUsage } = require("./composer-usage.cjs");
+
+const five = { kind: "session", id: "primary", windowDurationMins: 300 };
+const week = { kind: "weekly", id: "secondary", windowDurationMins: 10080 };
+function group(...windows) {
+  const limits = windows.map(([window, displayed]) => ({ reading: { window, displayed } }));
+  return { limits, weeklyLimits: limits.filter(({ reading }) => reading.window.kind === "weekly") };
+}
+
+test("prefer 5h even when the weekly group is first or the session is exhausted", () => {
+  const reading = composerLimit([group([week, 65]), group([five, 0])]);
+  assert.equal(reading.label, "5h");
+  assert.equal(reading.displayed, 0);
+});
+
+test("use T3's displayed percentage and general weekly limit for weekly-only plans", () => {
+  const weekly = group([week, 65]);
+  assert.equal(composerLimit([weekly]).label, "7d");
+  assert.equal(composerLimit([weekly]).displayed, 65);
+  assert.equal(composerLimit([{ ...weekly, weeklyLimits: [] }]), undefined);
+  const pooled = { members: [{ window: five }], usedPercent: 80 };
+  assert.equal(composerLimit([group([pooled, 20])]).displayed, 20);
+  assert.equal(composerLimit([group([pooled, 80])]).displayed, 80);
+});
+
+test("do not invent a 5h or 7d label for missing or unrelated limits", () => {
+  assert.equal(composerLimit([]), undefined);
+  const other = group([{ ...five, windowDurationMins: 180 }, 42], [{ kind: "monthly" }, 55]);
+  assert.equal(composerLimit([other]), undefined);
+  assert.equal(composerLimit([other, group([week, 80])]).label, "7d");
+  assert.equal(composerLimit([group([{ id: "five_hour" }, 50])]).label, "5h");
+});
+
+test("keep the trigger in an empty draft and use the model picker's account", () => {
+  const snapshot = { instanceId: "claudeAgent" };
+  const picker = {
+    environmentId: "local", selectedInstanceId: snapshot.instanceId, selectedModel: "haiku",
+    providerInstanceEntries: [{ snapshot }], composerControlsHidden: false,
+  };
+  let scope = null;
+  const React = {
+    createContext: () => ({}), useContext: () => scope, useId: () => "id", useRef: () => ({}),
+    createElement: (type, props, ...children) => ({ type, props, children }),
+  };
+  const { Indicator } = createComposerUsage(React, "root", "button", "panel", "usage", "context", composerLimit);
+  const draft = Indicator({ picker });
+  assert.deepEqual(draft.props.providers, [snapshot]);
+  const empty = draft.props.renderComposerSummary([], false, false);
+  assert.equal(empty.children[0].props["aria-label"], "Usage not reported yet");
+  assert.equal(empty.children[0].props.disabled, false);
+  assert.equal(empty.children[1].children[0].children[0], "Usage not reported yet");
+  scope = { providerInstanceId: "codex", model: "gpt", providers: [snapshot] };
+  const active = Indicator({ picker });
+  assert.equal(active.props.providerInstanceId, "claudeAgent");
+  assert.equal(active.props.model, "haiku");
+  const ready = active.props.renderComposerSummary([group([five, 25], [week, 70])], false, true);
+  assert.equal(ready.children[0].props["aria-label"], "5h 25% left");
+  assert.equal(ready.children[1].children[2].type, "usage");
+});
+
+// Exercise the bridge with local names different from the installed nightly.
+const bundle = [
+  'function Limits(p){let ref=(0,R.useRef)(null),g=Object.entries({}).map(x=>({reading:read(x,t,used),weeklyLimits:[]}));',
+  'if(!available&&quotas.length===0)return null;',
+  'return {open:!(saved[key]??!!week),onOpenChange:toggle,headingId:`thread-details-usage-heading`}}',
+  'function Tokens(t){return {headingId:`thread-details-context-heading`}}',
+  'function card(){return {usage:v.usage?(0,J.jsx)(Limits,{...p.usage,environmentId:p.environmentId}):null,',
+  'context:v.context&&p.usage.contextWindow?(0,J.jsx)(Tokens,{usage:p.usage.contextWindow}):null}}',
+  'function objective(){return {title:(0,J.jsxs)(Root,{children:[(0,J.jsxs)(Trigger,{openOnHover:!0,children:text}),',
+  '(0,J.jsx)(Popup,{side:`top`,width:`md`,padding:`compact`,"aria-label":tr(m(`Goal objective`))})]})}}',
+  'function controls(c){let {selectedInstanceId:si,selectedModel:sm,composerControlsHidden:h,restingHiddenBlockCount:b}=c;',
+  'return disabled?(0,J.jsx)(Unavailable,{"data-chat-provider-unavailable":`true`,children:text}):',
+  '(0,J.jsxs)(J.Fragment,{children:[picker,(0,J.jsxs)(J.Fragment,{children:[make({"data-resting-block":key})]})]})}',
+  'function chat(){let dlg=[(0,J.jsx)(Card,{usage:{providerInstanceId:pid,model:m,providers:list,',
+  'sources:config?.usageLimitSources??empty,contextWindow:ctx},taskList:tasks}),(0,J.jsx)(Host,{threadKey:thread,environmentId:env,cwd})];',
+  'return(0,J.jsx)(Parent,{checkpointScopes:data?.checkpointScopes,children:children})}function end(){}',
+].join("");
+
+test("wire native readings, popup sections and the per-thread scope without fixed bundle aliases", () => {
+  const js = patchComposerUsage(bundle);
+  new vm.Script(js);
+  assert.match(js, /myT3Usage\.wrap\(children,env,thread,\{providerInstanceId:pid/);
+  assert.match(js, /myT3Usage\.Indicator,\{picker:c\}\),picker/);
+  assert.match(js, /p\.renderComposerSummary\(g,used,!!available\|\|quotas\.length>0\)/);
+  assert.match(js, /\(R,Root,Trigger,Popup,Limits,Tokens,/);
+  assert.throws(() => patchComposerUsage(js), /already patched/);
+});
+
+test("reject ambiguous or incomplete builds before publishing", () => {
+  for (const js of ["", bundle + bundle, bundle.replace("weeklyLimits:", "other:"),
+    bundle.replace("thread-details-context-heading", "missing")]) {
+    assert.throws(() => patchComposerUsage(js), /Unsupported T3 ChatView/);
+  }
+});
