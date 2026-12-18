@@ -595,3 +595,232 @@ test("the document reader hands off to Files and ignores a delayed action from a
   await Promise.resolve();
   assert.deepEqual(actions, ["edit", "chat"]);
 });
+
+test("edits with stale native dates enter the recent five exactly once and keep their native date in Sources", t => {
+  const { api, model, ctx } = fixture();
+  const start = Date.UTC(2026, 11, 10);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const entries = Array.from({ length: 7 }, (_, i) => entry(String(i), start - 7000 + i, { createdAt: start - 9000 }));
+  const data = [{ ...sources[0], entries }];
+  const updates = index => index.list({ modified: true });
+  assert.equal(updates(model.memoryIndex(ctx, data))[6].title, "Test 0");
+  entries[0].body = "edited without bumping the file date";
+  const changed = model.memoryIndex(ctx, data);
+  const first = updates(changed)[0];
+  assert.equal(first.title, "Test 0");
+  assert.equal(first.unread, true);
+  assert.equal(first.recentAt, start);
+  assert.equal(changed.list({ group: "D:/Home" }).at(-1).at, entries[0].updatedAt);
+  changed.markRead(first);
+  t.mock.timers.tick(90000);
+  const refresh = () => createPanelModel(api).memoryIndex(ctx, data);
+  assert.equal(updates(refresh())[0].recentAt, start);
+  assert.equal(updates(refresh())[0].unread, false);
+  entries[1].body = "a later change";
+  const next = updates(refresh());
+  assert.deepEqual(next.slice(0, 2).map(r => r.title), ["Test 1", "Test 0"]);
+  assert.equal(next[0].recentAt, start + 90000);
+  assert.equal(next[1].recentAt, start);
+  assert.equal(next.filter(r => r.unread).length, 1);
+});
+
+test("category batches isolate source, new vs updated, versions and later individual reads", () => {
+  const { ctx, model } = fixture();
+  const data = sources.slice(0, 2).map((s, i) => ({ ...s, entries: [entry("edit-" + i, 100)] }));
+  const scan = () => model.memoryIndex(ctx, data);
+  scan();
+  for (const [i, source] of data.entries()) {
+    source.entries[0].body += " changed";
+    source.entries.push(entry("new-" + i, 200));
+  }
+  let index = scan();
+  const unread = (modified) => scan().list({ modified }).filter(r => r.unread).map(r => r.title);
+  assert.ok(index.hasUnread(null, true) && index.hasUnread(null, false));
+  const undoNew = index.markAllRead(null, false);
+  assert.equal(index.hasUnread(null, false), false);
+  assert.equal(index.hasUnread(null, true), true);
+  assert.deepEqual(unread(true), ["Test edit-0", "Test edit-1"]);
+  assert.equal(index.markAllRead(null, false), null);
+  const undoEdited = index.markAllRead(null, true);
+  assert.equal(index.hasUnread(), false);
+  index = scan();
+  index.markRead(index.list({})[0]);
+  data[0].entries[0].body = "newer revision while Undo is visible";
+  data[1].entries.push(entry("next", 300));
+  assert.deepEqual(unread(true), ["Test edit-0"]);
+  undoNew();
+  assert.deepEqual(unread(false), ["Test next", "Test new-1"]);
+  assert.deepEqual(unread(true), ["Test edit-0"]);
+  undoEdited();
+  assert.deepEqual(unread(true), ["Test edit-0", "Test edit-1"]);
+  assert.deepEqual(unread(false), ["Test next", "Test new-1"]);
+});
+
+test("each recent tab stays at five, with independent dots and an inbox only for unread rows outside the preview", async t => {
+  const { api, host, panels, show, ctx } = dock(t);
+  const entries = Array.from({ length: 7 }, (_, i) => entry("old-" + i, 100 + i));
+  api.memories = async () => [{ ...sources[0], entries }];
+  const fresh = () => host.find("Just learned");
+  const updates = () => host.find("Updated");
+  const dot = tab => !!tab().find("mta-p-dot");
+  const titles = () => host.find("mta-p-results").children.filter(el => el.find("mta-p-item"))
+    .map(el => el.find("mta-p-item").title);
+  const more = n => host.find("View all unread (" + n + ")");
+  const refresh = async () => { host.find("Refresh Memory").click(); await Promise.resolve(); };
+  show("memory");
+  await Promise.resolve();
+  assert.equal(titles().length, 5);
+  assert.equal(host.find("Show more"), undefined);
+  assert.doesNotMatch(host.textContent, /View all unread/);
+  assert.ok(!dot(fresh) && !dot(updates));
+  entries.forEach(e => { e.body += " edited"; });
+  entries.push(...Array.from({ length: 8 }, (_, i) => entry("fresh-" + i, 300 + i)));
+  await refresh();
+  const preview = titles();
+  assert.deepEqual(preview, [7, 6, 5, 4, 3].map(i => "Test fresh-" + i));
+  assert.ok(more(8) && dot(fresh) && dot(updates));
+  updates().click();
+  assert.deepEqual(titles(), [6, 5, 4, 3, 2].map(i => "Test old-" + i));
+  assert.ok(more(7) && dot(fresh) && dot(updates));
+  more(7).click();
+  assert.equal(titles().length, 7);
+  assert.ok(titles().every(name => name.includes("old-")));
+  assert.ok(!host.find("mta-p-sources"));
+  host.find("Back to recent memories").click();
+  assert.ok(more(7) && dot(updates));
+  fresh().click();
+  for (const name of preview) {
+    host.find(name).click();
+    host.find("Back to list").click();
+    assert.deepEqual(titles(), preview);
+  }
+  assert.ok(more(3) && dot(fresh));
+  more(3).click();
+  assert.deepEqual(titles(), [2, 1, 0].map(i => "Test fresh-" + i));
+  host.find("Test fresh-2").click();
+  panels.suspend();
+  show("tasks");
+  show("memory");
+  host.find("Back to list").click();
+  assert.deepEqual(titles(), ["Test fresh-1", "Test fresh-0"]);
+  for (const i of [1, 0]) {
+    host.find("Test fresh-" + i).click();
+    host.find("Back to list").click();
+  }
+  assert.deepEqual(titles(), preview);
+  assert.ok(!dot(fresh) && dot(updates) && panels.observe(ctx));
+  assert.doesNotMatch(host.textContent, /View all unread/);
+  updates().click();
+  more(7).click();
+  for (const i of [0, 1]) {
+    host.find("Test old-" + i).click();
+    host.find("Back to list").click();
+  }
+  host.find("Back to recent memories").click();
+  assert.ok(dot(updates));
+  assert.doesNotMatch(host.textContent, /View all unread/);
+  assert.equal(titles().length, 5);
+  host.find("D:/Home").click();
+  assert.equal(titles().length, 15);
+  host.find("Back to recent memories").click();
+  assert.equal(updates()["aria-pressed"], "true");
+});
+
+test("right-click or keyboard marks only the requested category, including hidden rows, with scoped Undo", async t => {
+  const { api, ctx, panels, host, show } = dock(t);
+  let action, undo, title, locale = "en";
+  const entries = Array.from({ length: 7 }, (_, i) => entry("base-" + i, 500 + i));
+  api.locale = () => locale;
+  api.memories = async () => [{ ...sources[0], entries }];
+  api.popup = async (_, trigger, agent, items) => { action = items[0]; };
+  api.undoNotice = (message, run) => { title = message; undo = run; };
+  const menu = (tab, keyboard = false) => {
+    const event = keyboard ? Object.assign(new Event("keydown", { cancelable: true }), { key: "F10", shiftKey: true }) :
+      new Event("contextmenu", { cancelable: true });
+    host.find(tab).dispatchEvent(event);
+    assert.ok(event.defaultPrevented);
+    return action;
+  };
+  show("memory");
+  await Promise.resolve();
+  assert.ok(menu("Updated").disabled);
+  for (let i = 0; i < 7; i++) {
+    entries[i].body = "changed";
+    entries.push(entry("incoming-" + i, 700 + i));
+  }
+  host.find("Refresh Memory").click();
+  await Promise.resolve();
+  menu("Updated").run();
+  assert.equal(title, "Memories marked as read");
+  assert.ok(menu("Updated").disabled);
+  assert.equal(host.find("Just learned")["aria-pressed"], "true");
+  assert.ok(host.find("Just learned").find("mta-p-dot") && panels.observe(ctx));
+  assert.equal(host.find("Updated").find("mta-p-dot"), undefined);
+  assert.ok(host.find("View all unread (7)"));
+  undo();
+  assert.ok(host.find("Updated").find("mta-p-dot"));
+  panels.suspend();
+  locale = "zh";
+  show("memory");
+  const fresh = menu("最近新增", true);
+  assert.equal(fresh.label, "全部标为已读");
+  fresh.run();
+  assert.ok(menu("最近新增").disabled);
+  assert.equal(title, "记忆已标为已读");
+  assert.ok(panels.observe(ctx));
+  host.find("已更新").click();
+  host.find("查看全部未读（7）").click();
+  assert.ok(host.find("未读更新"));
+  host.find("返回最近的记忆").click();
+  menu("已更新").run();
+  assert.equal(panels.observe(ctx), false);
+  undo();
+  assert.ok(panels.observe(ctx));
+  assert.equal(host.find("最近新增").find("mta-p-dot"), undefined);
+  assert.ok(host.find("查看全部未读（7）"));
+  const pending = menu("已更新");
+  ctx.memoryAccount = "different profile";
+  panels.observe(ctx);
+  pending.run();
+  await Promise.resolve();
+  assert.equal(panels.observe(ctx), false);
+  delete ctx.memoryAccount;
+  panels.observe(ctx);
+  await Promise.resolve();
+  assert.equal(panels.observe(ctx), true);
+});
+
+test("a failed @ or a delayed reference to an earlier version leaves the current unread dot intact", async t => {
+  const { api, host, panels, show, ctx, actions } = dock(t);
+  const entries = [entry("guide", 100)];
+  api.memories = async () => [{ ...sources[0], entries }];
+  show("memory");
+  await Promise.resolve();
+  const change = async text => {
+    entries[0].body = text;
+    host.find("Refresh Memory").click();
+    await Promise.resolve();
+  };
+  await change("first update");
+  host.find("Updated").click();
+  api.reference = async () => { throw Error("Composer unavailable"); };
+  host.find("Reference in Friday checks").click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(actions.includes("Composer unavailable"));
+  assert.ok(host.find("Updated").find("mta-p-dot") && panels.observe(ctx));
+  let finish;
+  api.reference = () => new Promise(resolve => { finish = resolve; });
+  host.find("Reference in Friday checks").click();
+  const before = Date.now;
+  t.mock.method(Date, "now", () => before() + 70000);
+  entries[0].body = "second update";
+  window.dispatchEvent(new Event("focus"));
+  await Promise.resolve();
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(host.find("Updated").find("mta-p-dot") && panels.observe(ctx));
+  api.reference = async () => {};
+  host.find("Reference in Friday checks").click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(panels.observe(ctx), false);
+});

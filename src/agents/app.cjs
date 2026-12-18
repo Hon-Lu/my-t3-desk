@@ -128,6 +128,7 @@ function install(native, modules) {
       const id = native.toastManager.add({
         type: "success", title, timeout: 7000,
         actionProps: {
+          "data-mta-memory-undo": "",
           children: cn() ? "撤销" : "Undo",
           onClick: () => {
             native.toastManager.close(id);

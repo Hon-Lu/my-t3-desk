@@ -28,6 +28,7 @@ function createPanelModel(api) {
     const cacheKey = key(ctx, "seen-v2-" + provider + ":" + account);
     const seen = api.store(cacheKey) || {};
     const next = {};
+    const observedAt = Date.now();
     let changed = false;
     const groups = sources.map((source, index) => {
       const group = {
@@ -85,22 +86,23 @@ function createPanelModel(api) {
           const names = item.notes?.map(revision);
           const inputs = names?.length ? pending.filter((r) => names.includes(r.pending)) : pending;
           if (names?.length && inputs.length) {
-            last = { version, read: inputs.every((r) => r.read) };
+            last = { version, read: inputs.every((r) => r.read),
+              detected: inputs.reduce((max, r) => Math.max(max, r.detected || 0), 0) };
           }
         }
         const edited = !!last && last.version !== version;
-        // Some providers omit timestamps. Never show all old documents as
-        // "new" on first access, or use a refresh time as a file date.
+        // Native dates may be absent or unchanged after an edit. Only stamp
+        // real changes after discovery, never a refresh or a read action.
         const modified = edited || !!last?.modified || (created > 0 && updated > created);
         const date = modified ? updated || created : created || updated;
         const read = !edited && (last ? last.read : !baseline);
-        const detected = date ? 0 : edited ? Date.now() : last?.detected || (read ? 0 : Date.now());
+        const detected = edited ? observedAt : last?.detected || (!date && !read ? observedAt : 0);
         receipts[id] = { version, modified, detected, read, pending: note, batch: read ? last?.batch : undefined };
         if (previous?.[id]?.version !== version || last.pending !== note ||
             last.modified !== modified || last.detected !== detected) changed = true;
         group.rows.push({
           id, group, title, body: item.body, path: item.path, version, modified, pending: !!item.pending,
-          at: date || detected, detected: !!detected, unread: !read,
+          at: date || detected, detected: !date && !!detected, recentAt: detected || date, unread: !read,
         });
       }
       if (previous && Object.keys(previous).length !== Object.keys(receipts).length) changed = true;
@@ -140,12 +142,21 @@ function createPanelModel(api) {
       row.unread = false;
     }
 
-    function markAllRead(group) {
+    function unreadIn(row, group, modified) {
+      return row.unread && (!group || row.group.path === group) &&
+        (modified == null || row.modified === modified);
+    }
+
+    function hasUnread(group, modified) {
+      return rows.some(row => unreadIn(row, group, modified));
+    }
+
+    function markAllRead(group, modified) {
       const latest = api.store(cacheKey);
       const batch = crypto.getRandomValues(new Uint32Array(2)).join("-");
       let changed = false;
       for (const row of rows) {
-        if (!row.unread || (group && row.group.path !== group)) continue;
+        if (!unreadIn(row, group, modified)) continue;
         const receipt = receiptFor(latest, row);
         if (!receipt || receipt.read) continue;
         receipt.read = true;
@@ -173,14 +184,18 @@ function createPanelModel(api) {
       };
     }
 
+    // Keep Sources and search in provider order. On the two recent tabs,
+    // prefer when a change was observed, breaking ties by the native date.
+    let recent;
     function list({ group, search = "", modified = false }) {
       const q = search.trim().toLowerCase();
       const source = group ? groups.find((g) => g.path === group)?.rows || [] : rows;
       if (q) return source.filter((r) => [r.title, r.body, r.group.name].join(" ").toLowerCase().includes(q));
       if (group) return source;
-      return rows.filter((row) => row.at && row.modified === modified);
+      recent ??= rows.filter(row => row.recentAt).sort((a, b) => b.recentAt - a.recentAt);
+      return recent.filter(row => row.modified === modified);
     }
-    return { rows, groups, list, markRead, markAllRead, syncRead, cacheKey };
+    return { rows, groups, list, hasUnread, markRead, markAllRead, syncRead, cacheKey };
   }
 
   function tasks(ctx) {
@@ -391,6 +406,7 @@ function panelCopy(locale) {
 }
 
 const providers = { codex: "Codex", claude: "Claude" };
+const recentMemoryLimit = 5;
 
 function createPanels(api) {
   const model = createPanelModel(api);
@@ -428,7 +444,7 @@ function createPanels(api) {
   // conversations share one in-flight read and a single in-memory result.
   function notifyReadChange() {
     if (!feed) return;
-    const unread = !!feed.index?.rows.some((row) => row.unread);
+    const unread = !!feed.index?.hasUnread();
     if (feed.unread !== unread) {
       feed.unread = unread;
       api.changed();
@@ -497,7 +513,7 @@ function createPanels(api) {
     return false;
   }
 
-  async function memoryMenu(event, trigger, group) {
+  async function memoryMenu(event, trigger, { group, modified } = {}) {
     if (event.type === "keydown" && event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
     event.preventDefault();
     event.stopPropagation();
@@ -505,13 +521,13 @@ function createPanels(api) {
     if (!source || source.id !== memoryScope(ctx)) return;
     const { t } = panelCopy(api.locale?.());
     const index = source.index;
-    const available = index?.rows.some((row) => row.unread && (!group || row.group.path === group));
+    const available = index?.hasUnread(group, modified);
     try {
       await api.popup(event, trigger, ctx.agent, [{
         id: "read", label: t("Mark all as read", "全部标为已读"), disabled: !available,
         run() {
           if (!available || source !== feed || source.id !== memoryScope(api.current())) return;
-          const undo = index.markAllRead(group);
+          const undo = index.markAllRead(group, modified);
           if (!undo) return;
           syncReceipts(index.cacheKey);
           api.undoNotice(t("Memories marked as read", "记忆已标为已读"), () => {
@@ -548,14 +564,14 @@ function createPanels(api) {
 
     let loading = false, busy = false, error = "", instructions = null;
     let { info = false, selected = null, category = "inbox", tracking = null, accepted = null,
-      group = null, search = "", find = false, modified = false, all = false, zeros = false,
+      group = null, search = "", find = false, modified = false, unreadOnly = false, zeros = false,
       archivePage = 0, scroll = 0 } = page;
     let history, historyVersion, loadingHistory, historyError;
     let memory = kind === "memory" ? feed?.index : null;
     const provider = providers[ctx.thread?.provider];
     function snapshot() {
       return { info, selected, category, tracking, accepted, group, search, find, modified,
-        all, zeros, archivePage, scroll, top: content.scrollTop };
+        unreadOnly, zeros, archivePage, scroll, top: content.scrollTop };
     }
     const view = { kind, root, identity, locale, sync, refresh, track, snapshot,
       release: kind === "tasks" ? () => api.taskHistory?.release(ctx) : null,
@@ -658,15 +674,17 @@ function createPanels(api) {
         api.taskHistory?.release(ctx);
         paint(0);
       }));
-      else if (group) head.append(tool(t("Back to recent memories", "返回最近的记忆"), "left", () => openGroup(null)));
+      else if (group || unreadOnly) head.append(tool(t("Back to recent memories", "返回最近的记忆"), "left", () => openGroup(null)));
       if (source) head.append(badge(source));
-      const title = node("b", "mta-p-grow mta-p-clip", !tracking && !selected && category === "archive"
-        ? t("Archived tasks", "已归档任务") : source?.name || caption);
+      let heading = source?.name || caption;
+      if (!tracking && !selected && category === "archive") heading = t("Archived tasks", "已归档任务");
+      if (!selected && unreadOnly) heading = modified ? t("Unread updates", "未读更新") : t("Unread additions", "未读新增");
+      const title = node("b", "mta-p-grow mta-p-clip", heading);
       title.title = source?.path || title.textContent;
       head.append(title);
       if (kind === "memory" && provider) head.append(span("mta-p-provider", provider));
       if (kind === "tasks") head.append(span("mta-p-agent mta-p-clip", ctx.agent.name));
-      if (kind === "memory" && memory && !error && !selected && !find && !group) {
+      if (kind === "memory" && memory && !error && !selected && !find && !group && !unreadOnly) {
         head.append(tool(t("Search memories", "搜索记忆"), "search", () => {
           find = true;
           paint(0);
@@ -693,8 +711,8 @@ function createPanels(api) {
             "Track replies or create a task for this chat. Attach a newer reply to review it as a new version. Acceptance is a local bookmark only. Tool approvals stay in T3.",
             "可以跟踪回复，也可以为当前对话新建任务。关联新的回复后，可将其作为新版本验收。验收只在本地记录，工具授权仍在 T3 中进行。"),
           memory: t(
-            "Memory follows this chat’s provider. Open an entry or use @ to mark it as read. Right-click a source or the Memory tab to mark all as read. Undated entries are listed under Sources.",
-            "记忆来自当前对话的模型服务商。打开单条记忆或使用 @ 引用即可标为已读。右键点击来源或记忆标签页可全部标为已读。无日期的条目可在来源中查看。"),
+            "Each tab shows the five latest changes for this provider. Open an entry or use @ to mark it as read. Right-click a category, a source or the Memory tab to mark all as read. Find older entries under Sources or in search.",
+            "每个分类显示当前模型服务商最近的五条变更。打开单条记忆或使用 @ 引用即可标为已读。右键点击分类、来源或记忆标签页可全部标为已读。可在来源中查看或搜索历史记忆。"),
           instructions: t(
             "The agent’s home folder contains these instructions. T3 provides linked folder paths separately. Each provider decides which files it loads and manages its own memory.",
             "这些指引保存在智能体的主文件夹中。T3 另行提供关联文件夹的路径。各模型服务商会自行决定加载哪些文件，并独立管理记忆。"),
@@ -707,6 +725,10 @@ function createPanels(api) {
       if (!current()) return;
       const home = memory?.groups.find((g) => g.home);
       if (home) home.name = ctx.agent.name;
+      if (unreadOnly && !selected && memory && !error && !memory.hasUnread(null, modified)) {
+        unreadOnly = false;
+        top = 0;
+      }
       header();
       footer.replaceChildren();
       content.replaceChildren();
@@ -817,19 +839,23 @@ function createPanels(api) {
         paint();
         return api.toast(t("This memory has changed. Check its current source before referencing it.", "这条记忆已变更。请先核对当前来源，再进行引用。"));
       }
-      mark(row);
-      if (!selected) paint();
       // Cite the selected record and its native source, never a memory collection.
       const title = row.title.replace(/\s+/g, " ").slice(0, 180);
       // @memory and @task look like file mentions to T3. Keep the reference
       // readable without silently attaching a file or the entire memory index.
       const source = row.group.home ? ctx.agent.name : row.group.name;
       return leave(async () => {
-        const id = await api.memoryReference?.(ctx, row);
+        const id = api.memoryReference && await api.memoryReference(ctx, row);
         if (!current() || api.current().memoryAccount !== ctx.memoryAccount)
           throw new Error(t("Chat or account changed. Reference the memory again.", "对话或账号已更改，请重新引用记忆。"));
         const detail = id ? "memory_lookup source=" + JSON.stringify(row.group.home ? "agent" : source) + " id=" + id : row.path;
         await api.reference("[" + t("Memory", "记忆") + " · " + source + "] “" + title + "” (" + detail + ")", ctx.thread.id);
+        // A blocked composer or an edit during insertion must not clear a dot.
+        const linked = current() && memory?.rows.find(r => r.id === row.id && r.version === row.version);
+        if (linked) {
+          mark(linked);
+          if (!selected) paint();
+        }
       });
     }
 
@@ -842,10 +868,12 @@ function createPanels(api) {
 
     function memoryRow(row) {
       const summary = inlineMarkdown(span("mta-p-summary"), row.title);
+      const recent = !group && !find;
+      const at = recent ? row.recentAt : row.at;
       const meta = span("mta-p-row mta-p-meta",
         row.unread && span("mta-p-dot"), span("mta-p-clip", row.group.home ? t("Agent", "智能体") : row.group.name),
-        row.at > 0 && span("mta-p-clip", "· " + relative(row.at, row.detected)),
-        row.unread && row.modified && t("· Updated", "· 已更新"), pendingBadge(row));
+        at > 0 && span("mta-p-clip", "· " + relative(at, row.detected || at !== row.at)),
+        !recent && row.unread && row.modified && t("· Updated", "· 已更新"), pendingBadge(row));
       const open = button(row.title, () => {
         mark(row);
         setSelected(row.id);
@@ -860,7 +888,7 @@ function createPanels(api) {
       search = "";
       find = false;
       selected = null;
-      all = false;
+      unreadOnly = false;
       paint(0);
     }
 
@@ -941,6 +969,23 @@ function createPanels(api) {
       return item;
     }
 
+    function bindReadMenu(trigger, target) {
+      trigger.setAttribute("aria-haspopup", "menu");
+      const menu = event => { if (current()) memoryMenu(event, trigger, target); };
+      trigger.addEventListener("contextmenu", menu);
+      trigger.addEventListener("keydown", menu);
+    }
+
+    function memoryTab(label, updates) {
+      const item = tab(label, modified === updates, () => { modified = updates; paint(0); });
+      if (memory.hasUnread(null, updates)) {
+        item.append(span("mta-p-dot"));
+        item.setAttribute("aria-label", label + t(" · Unread", " · 有未读记忆"));
+      }
+      bindReadMenu(item, { modified: updates });
+      return item;
+    }
+
     function showMemory() {
       if (!provider) {
         content.append(empty(ctx.thread?.id
@@ -965,23 +1010,30 @@ function createPanels(api) {
     }
 
     function listMemory(out) {
-      const recent = !group && !find;
+      const recent = !group && !find && !unreadOnly;
       const rows = find && !search.trim() ? memory.rows : memory.list({ group, search, modified });
+      if (unreadOnly) {
+        out.append(...rows.filter(row => row.unread).map(memoryRow));
+        return;
+      }
       if (recent) {
-        const select = (value) => { modified = value; all = false; paint(0); };
         const tabs = filters(t("Memory changes", "记忆变化"));
-        tabs.append(tab(t("Just learned", "最近新增"), !modified, () => select(false)),
-          tab(t("Updated", "已更新"), modified, () => select(true)));
+        tabs.setAttribute("data-mta-memory-tabs", "");
+        tabs.append(memoryTab(t("Just learned", "最近新增"), false), memoryTab(t("Updated", "已更新"), true));
         out.append(tabs);
       }
       const none = search.trim() ? t("No matching memories.", "没有匹配的记忆。") : group ? t("No memories here yet.", "该来源暂无记忆。")
         : modified ? t("No recent updates.", "最近没有更新。") : memory.rows.length && memory.rows.every((row) => !row.at)
           ? t("Undated memories are listed under Sources.", "没有日期的记忆可在“来源”中查看。") : t("No new memories yet.", "最近没有新增记忆。");
-      const shown = recent && !all ? rows.slice(0, 4) : rows;
+      const shown = recent ? rows.slice(0, recentMemoryLimit) : rows;
       if (shown.length) out.append(...shown.map(memoryRow));
       else out.append(empty(none));
       if (!recent) return;
-      if (rows.length > 4) out.append(link(all ? t("Show less", "收起") : t("Show more", "显示更多"), () => { all = !all; paint(); }, "down"));
+      if (rows.some((row, i) => i >= recentMemoryLimit && row.unread)) {
+        const count = rows.filter(row => row.unread).length;
+        const label = t("View all unread (" + count + ")", "查看全部未读（" + count + "）");
+        out.append(button(label, () => { unreadOnly = true; paint(0); }, "mta-p-link", label, icon("right")));
+      }
 
       const groups = memory.groups;
       out.append(div("mta-p-row mta-p-sources", node("b", "mta-p-grow", t("Sources", "来源")),
@@ -1003,10 +1055,7 @@ function createPanels(api) {
           span("mta-p-count", error ? (rows.length ? size + t(" · Partial", " · 部分可用") : t("Unavailable", "不可用")) : size),
           icon("right"));
         line.title = source.path;
-        line.setAttribute("aria-haspopup", "menu");
-        const menu = (event) => { if (current()) memoryMenu(event, line, source.path); };
-        line.addEventListener("contextmenu", menu);
-        line.addEventListener("keydown", menu);
+        bindReadMenu(line, { group: source.path });
         out.append(line);
       }
       if (vacant) out.append(link(zeros ? t("Hide empty sources", "隐藏空来源")

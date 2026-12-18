@@ -316,7 +316,7 @@
     .mta-p-fresh { font-size: 0; gap: 0; }
   }
   @container (max-width: 268px) {
-    .mta-p-tab span, .mta-p-agent { display: none; }
+    .mta-p-tab span:not(.mta-p-dot), .mta-p-agent { display: none; }
     button.mta-p-tab { flex: 1 1 auto; padding-inline: 2px; }
     button.mta-p-btn { padding-inline: 7px; }
   }
@@ -324,5 +324,19 @@
     button.mta-p-tool, button.mta-p-btn, button.mta-p-tab { min-height: 34px; }
     button.mta-p-tool { width: 32px; }
     .mta-p-record > .mta-p-tool { margin-top: 4px; }
+  }
+}
+
+/* Keep the native Undo toast clear of the category that was just clicked. */
+@supports (right: anchor(--mta-memory-tabs left)) and (position-try-fallbacks: --mta-below-tabs) {
+  [data-mta-memory-tabs] { anchor-name: --mta-memory-tabs; }
+  body:has([data-mta-memory-tabs]) [data-slot="toast-viewport"][data-position="top-right"]:has(> :only-child [data-mta-memory-undo]) {
+    /* A sheet can be mounted after the portal and have no usable anchor. */
+    right: calc(anchor(--mta-memory-tabs left, 100vw) + var(--toast-inset));
+    position-try-fallbacks: --mta-below-tabs;
+  }
+  @position-try --mta-below-tabs {
+    right: var(--toast-inset);
+    top: calc(anchor(--mta-memory-tabs bottom, calc(var(--workspace-topbar-height) + 84px)) + 12px);
   }
 }
