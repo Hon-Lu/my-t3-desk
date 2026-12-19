@@ -5,7 +5,7 @@ A personal [T3 Code](https://github.com/pingdotgg/t3code) workspace for Claude a
 ![My T3 Desk with two agents, a checkout fix, and project memories](preview.png)
 
 - **Agents** — Link several projects to one agent and open separate chats for different tasks.
-- **Tasks** — Track follow-ups from chat, review results, and reopen work in the original thread.
+- **Tasks** — Check replies and requests in Inbox, follow live work in Working, and accept a task to close it. Additional work starts a new task.
 - **Memory** — Browse changes by project and cite a memory with `@`. Claude and Codex keep separate memories.
 - **Chat** — Codex-style light and dark themes, inline attachments, and context and usage limits in the composer.
 

@@ -202,7 +202,7 @@ function browser(d, managed) {
   return { ctx, api, key, messages, reads, model: createPanelModel(api), connect, bridge: connect() };
 }
 
-test("browser archive is lazy, releases history, prevents duplicate links and reloads a reopened card by its shard", async t => {
+test("browser archive is lazy, releases history, keeps closed cards read-only and allows new tasks", async t => {
   const d = fixture(t);
   for (let i = 0; i < 80; i++) d.put(card("card" + i, 1000 + i));
   const current = card("work", Date.now(), "active");
@@ -216,43 +216,38 @@ test("browser archive is lazy, releases history, prevents duplicate links and re
   const msg = { id: old.versions[0].id, text: old.id, createdAt: 1049 };
   b.messages.push(msg);
   assert.equal(model.alreadyLinked(ctx, msg).id, old.id);
-  assert.throws(() => model.change(ctx, old, "link", msg), /already tracked/);
+  assert.throws(() => model.change(ctx, old, "link", msg), /closed/);
   bridge.release(ctx);
   assert.equal(bridge.archivedTask(ctx, old.id), undefined);
   await bridge.history(ctx);
   reads.length = 0;
-  const active = model.change(ctx, old, "reopen");
-  assert.throws(() => model.change(ctx, old, "undo"), /changed/);
-  await new Promise(resolve => setImmediate(resolve));
+  for (const action of ["undo", "reopen", "remove", "review", "active", "accept"]) {
+    assert.throws(() => model.change(ctx, old, action), /closed/);
+  }
   const cold = Object.values(head.cold).flat().map(id => id + ".json");
-  assert.deepEqual(reads.filter(k => cold.includes(k)), head.cold[journal.shard(old.id)].map(id => id + ".json"));
-  assert.equal(model.bucket(active), "active");
-  assert.equal(active.versions.at(-1).acceptedAt, 1050);
-  assert.throws(() => model.change(ctx, active, "review"), /unavailable/);
-  assert.throws(() => model.change(ctx, active, "accept"), /source/);
-  assert.equal(model.count(), 0);
-  d.store.maintain();
-  const next = b.connect();
-  assert.equal((await next.history(ctx)).length, 79);
-  assert.deepEqual(model.tasks(ctx).find(t => t.id === old.id), active);
+  assert.deepEqual(reads.filter(k => cold.includes(k)), []);
+  assert.equal(model.bucket(old), "archive");
   const updated = { id: "new", text: "updated", createdAt: Date.now() };
   b.messages.push(updated);
-  const linked = model.change(ctx, active, "link", updated);
-  assert.equal(model.count(), 1);
-  assert.equal(linked.versions[1].acceptedAt, null);
+  const linked = model.change(ctx, { title: old.title, state: "check" }, "create", updated);
+  assert.notEqual(linked.id, old.id);
+  assert.equal(model.count(), 0);
   const accepted = model.change(ctx, linked, "accept");
   assert.equal(model.count(), 0);
-  assert.equal(accepted.versions[0].acceptedAt, 1050);
-  assert.ok(accepted.versions[1].acceptedAt > 1050);
   await new Promise(resolve => setImmediate(resolve));
+  d.store.maintain();
   assert.deepEqual(taskStore(d.root).select({ mode: "accepted" }).tasks, [accepted]);
+  const next = b.connect();
+  assert.equal((await next.history(ctx)).length, 80);
+  assert.deepEqual(next.archivedTask(ctx, old.id), old);
+  next.release(ctx);
   const original = d.read().cold[Object.keys(d.read().cold)[0]][0] + ".json";
   fs.writeFileSync(path.join(d.root, "views", original), '{"gzip":"bad"}');
   await assert.rejects(next.history(ctx), /unavailable/);
   assert.equal(taskStore(d.root).select({ id: old.id }).tasks.length, 1);
 });
 
-test("manual browser mode archives locally, survives reloading and allows undo without losing v1", async t => {
+test("manual browser mode archives locally, survives reloading and retains all versions without allowing undo", async t => {
   const d = fixture(t), b = browser(d, false);
   const old = card("legacy", 400);
   old.versions.unshift(card("older", 300).versions[0]);
@@ -263,34 +258,33 @@ test("manual browser mode archives locally, survives reloading and allows undo w
   const fresh = b.connect();
   const [archived] = await fresh.history(b.ctx);
   assert.deepEqual(archived, old);
-  const changed = b.model.change(b.ctx, archived, "undo");
-  assert.equal(changed.state, "check");
-  assert.equal(changed.versions[0].acceptedAt, 300);
-  assert.equal(changed.versions[1].acceptedAt, null);
-  assert.equal(b.model.count(), 2);
-  assert.deepEqual(await b.connect().history(b.ctx), []);
+  assert.throws(() => b.model.change(b.ctx, archived, "undo"), /closed/);
+  assert.equal(b.model.count(), 1);
+  assert.deepEqual(await b.connect().history(b.ctx), [old]);
   assert.deepEqual(fs.readdirSync(d.events), []);
 });
 
-test("reopening via a verified delivery retains v1, rejects stale revisions and waits for user acceptance of v2", t => {
+test("an agent can reuse a title but never change a closed task, even by exact id", t => {
   const d = fixture(t), task = card("example", 200);
   d.put(task);
   const session = { root: d.root, thread: "chat", context() {},
     verify() { return { reply: { id: "v2", at: Date.now(), rev: "2", acceptedAt: null } }; } };
   const ctx = { run: { id: "test" }, active: { title: "App" } };
   const service = taskService(session);
-  assert.throws(() => service.update({ id: task.id, state: "review", revision: 1 }, ctx), /revision/);
-  const receipt = service.update({ id: task.id, state: "review", revision: 200 }, ctx);
+  for (const revision of [1, 200]) {
+    assert.throws(() => service.update({ id: task.id, state: "deliver", revision }, ctx), /closed/);
+  }
+  const receipt = service.update({ title: task.title, state: "deliver" }, ctx);
   assert.ok(receipt.pending);
   const v2 = taskService(session).list({}).tasks[0];
-  assert.equal(v2.id, task.id);
-  assert.equal(v2.state, "review");
-  assert.equal(v2.versions, 2);
-  assert.equal(service.list({ archived: true }).total, 0);
-  const current = d.store.select({ id: task.id }).tasks[0];
-  assert.deepEqual(current.versions.map(v => v.acceptedAt), [200, null]);
+  assert.notEqual(v2.id, task.id);
+  assert.equal(v2.state, "replied");
+  assert.equal(v2.versions, 1);
+  assert.equal(service.list({ archived: true }).total, 1);
+  assert.deepEqual(d.store.select({ id: task.id }).tasks[0], task);
+  const current = d.store.select({ id: v2.id }).tasks[0];
   d.put({ ...current, state: "done", updatedAt: current.updatedAt + 10 }, current, "agent");
-  assert.equal(service.list({}).tasks[0].state, "review");
+  assert.equal(service.list({}).tasks[0].state, "replied");
 });
 
 test("ordinary repeated queries do not reread history or regenerate the web index", t => {
@@ -334,7 +328,7 @@ test("a visible browser ages out a card without starting an agent or rewriting t
   assert.equal(fs.readdirSync(d.events).length, 0);
 });
 
-test("archive retries when another chat reopens a task during a page read", async t => {
+test("archive retries when another chat closes a task during a page read", async t => {
   const d = fixture(t), old = card("race", 200);
   d.put(old);
   d.put(card("keep", 190));
@@ -344,11 +338,11 @@ test("archive retries when another chat reopens a task during a page read", asyn
   b.api.run = async (op, data) => {
     if (!changed && data.relativePath?.includes("/views/")) {
       changed = true;
-      d.put({ ...old, state: "active", updatedAt: Date.now() }, old);
+      d.put(card("new", 300));
       taskStore(d.root).maintain();
     }
     return run(op, data);
   };
-  assert.deepEqual((await b.bridge.history(b.ctx)).map(t => t.id), ["keep"]);
-  assert.deepEqual(b.model.tasks(b.ctx).map(t => t.id), ["race"]);
+  assert.deepEqual((await b.bridge.history(b.ctx)).map(t => t.id), ["new", "race", "keep"]);
+  assert.deepEqual(b.model.tasks(b.ctx), []);
 });

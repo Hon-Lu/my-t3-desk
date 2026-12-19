@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createPinPolicy, patchStore, patchTabs } = require("./agents-surfaces.cjs");
-const { createSurfaceState, pinLayout } = require("../src/agents/surfaces.cjs");
+const { createSurfaceState, createSurfaces, pinLayout } = require("../src/agents/surfaces.cjs");
 
 const file = { id: "files", kind: "files" };
 const opened = { isOpen: true, surfaces: [file], activeSurfaceId: "files" };
@@ -75,6 +75,46 @@ function setup() {
   visit("1");
   return { actions, pins, state, mount, visit, panels };
 }
+
+test("a task update can wake the pin without any Inbox count or unread memory", () => {
+  const { state, panels, visit } = setup();
+  let updates = false;
+  panels.taskUnread = () => updates;
+  visit("1");
+  const before = state.get();
+  updates = true;
+  visit("1");
+  assert.notEqual(state.get(), before);
+  assert.equal(state.get().count, 0);
+  assert.equal(state.get().taskUnread, true);
+  assert.equal(state.get().unread, false);
+  updates = false;
+  visit("1");
+  assert.equal(state.get().taskUnread, false);
+});
+
+test("the collapsed Tasks pin keeps the Inbox number ahead of its unread dot", () => {
+  const props = { open: false, selectionScope: "env:chat", activeSurfaceId: null, surfaces: [] };
+  const React = {
+    createContext: () => ({}), useContext: () => props, useSyncExternalStore: (_, get) => get(),
+    useLayoutEffect() {}, useRef: () => ({}), createElement: (tag, props, ...children) => ({ tag, props, children }),
+  };
+  const ctx = { environmentId: "env", agent: { id: "a" }, thread: { id: "chat" } };
+  let count = 0;
+  const surface = createSurfaces({ current: () => ctx, translate: s => s, locale: () => "en" }, { React },
+    { observe: () => false, count: () => count, taskUnread: () => true }, {});
+  const tab = () => {
+    surface.sync(ctx);
+    return surface.Tabs({}).children[0].props.render;
+  };
+  assert.match(tab().props["aria-description"], /Unread/);
+  props.open = true;
+  assert.equal(tab().props["aria-description"], undefined);
+  props.open = false;
+  count = 2;
+  assert.equal(tab().props["aria-description"], "Tasks (2)");
+  assert(!tab().children.some(n => n?.tag === "i"));
+});
 
 test("task counts and unread memory indicators update independently while another surface is active", () => {
   const { state, panels, visit } = setup();

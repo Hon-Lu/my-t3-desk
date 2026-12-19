@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 const { reject } = require("./session.cjs");
-const { taskEvent } = require("../agents/journal.cjs");
+const { taskEvent, recordRun, captureRunHistory } = require("../agents/journal.cjs");
 const { taskStore } = require("./task-store.cjs");
 
 function file(dir, id) {
@@ -17,6 +17,15 @@ function read(dir) {
   return fs.readdirSync(dir, { withFileTypes: true })
     .filter(d => d.isFile() && /^[a-z0-9_-]+\.json$/i.test(d.name))
     .map(d => JSON.parse(fs.readFileSync(path.join(dir, d.name), "utf8")));
+}
+
+// Report persisted intent only. Live execution and requests belong to T3.
+function storedState(task) {
+  if (task.state === "done") return "accepted";
+  if (task.state === "ask") return "decision";
+  if (task.state === "check" || (task.versions.length &&
+      (!task.runId || task.runs?.some(run => run.id === task.runId && run.version)))) return "replied";
+  return "active";
 }
 
 // The browser may be closed. The stdio process publishes a change only when
@@ -42,26 +51,28 @@ function taskService(session) {
         }
         if (!result.discard) {
           const [existing] = store.select({ id: event.id, thread: session.thread }).tasks;
-          // The user may have accepted the previous delivery while a revision
-          // was streaming. Preserve that receipt, never transfer it to v2.
-          if (result.reply && existing?.state === "done" && existing.threadId === event.threadId &&
-              existing.versions.length === event.task.versions.length && existing.versions.length &&
-              existing.versions.every((v, i) => v.id === event.task.versions[i].id && v.rev === event.task.versions[i].rev)) {
-            event.before = existing.updatedAt;
-            event.at = event.task.updatedAt = Math.max(event.at, existing.updatedAt + 1);
-            event.task.versions = existing.versions;
-          }
-          if ((existing?.updatedAt ?? null) === event.before) {
+          // A late delivery must never reopen a task the user has closed.
+          if (existing?.state !== "done" && (existing?.updatedAt ?? null) === event.before) {
+            const before = event.task.versions.length;
             if (result.reply) {
               if (!store.select({ thread: session.thread, mode: "all", reply: result.reply.id }).total) {
                 event.task.versions.push(result.reply);
-                event.task.state = "check";
+                event.task.state = "active";
               } else result.manual = true;
             }
             if (result.manual) {
               if (existing && existing.state !== "done") event.task.state = existing.state;
               event.task.manualLink = true;
             }
+            const delivered = event.task.versions.length > before;
+            recordRun(event.task, existing, item.runId, delivered);
+            if (delivered && session.historyRuns) captureRunHistory(event.task, session.historyRuns);
+            // Read visible titles and reports from T3 when the panel opens.
+            const work = event.task.runs.filter(run => !run.version ||
+              (delivered && run.version === event.task.versions.length));
+            const snapshot = session.assignments?.(work.map(run => run.id), delivered && result.reply.at) || new Map();
+            event.task.runs = event.task.runs.map(run => snapshot.has(run.id)
+              ? { ...run, nodes: snapshot.get(run.id) } : run);
             fs.mkdirSync(log, { recursive: true });
             const tmp = target + "." + randomUUID() + ".tmp";
             fs.writeFileSync(tmp, JSON.stringify({ ...event, spool: 2 }), { flag: "wx", mode: 0o600 });
@@ -80,7 +91,7 @@ function taskService(session) {
       thread: input.scope === "agent" ? undefined : session.thread,
       mode: input.archived ? "archived" : input.accepted ? "accepted" : "open" });
     return { total, tasks: tasks.map(t => ({
-      id: t.id, title: t.title, state: ({ check: "review", ask: "decision", done: "accepted" })[t.state] || "active",
+      id: t.id, title: t.title, state: storedState(t),
       revision: t.updatedAt,
       versions: t.versions.length, ...(t.note && { note: !input.id && t.note.length > 140 ? t.note.slice(0, 139) + "…" : t.note }), ...(t.manualLink && { needsLink: true }),
       ...(t.threadId !== session.thread && { otherChat: t.threadTitle.slice(0, 100) || true }),
@@ -102,11 +113,13 @@ function taskService(session) {
     }
     if (!input.id && !title) reject("Give the new task a short title.");
     const { tasks: own } = store.select({ thread: session.thread, id: input.id, title: input.id ? undefined : title,
-      mode: "recent", limit: 2 });
+      mode: input.id ? "recent" : "open", limit: 2 });
     if (own.length > 1 || (input.id && !own.length)) reject("No unique task in this chat. Use task_list.");
     const prior = own[0];
+    if (prior?.state === "done") reject("This task is closed. Start a new task for additional work.");
     const state = input.state === "decision" ? "ask" : "active";
-    if (prior && input.state !== "review" && prior.state === state && prior.note === note)
+    if (prior && input.state !== "deliver" && prior.state === state && prior.note === note &&
+        (prior.runId === run.id || !input.id || prior.updatedAt !== input.revision))
       return { id: prior.id, revision: prior.updatedAt, unchanged: true };
     if (prior && (!input.id || prior.updatedAt !== input.revision)) {
       reject("Use task_list, then pass this chat's task id and current revision.");
@@ -123,10 +136,10 @@ function taskService(session) {
     const event = taskEvent(receipt, prior, task, "agent");
     fs.mkdirSync(pending, { recursive: true });
     fs.writeFileSync(file(pending, receipt), JSON.stringify({
-      receipt, event, runId: run.id, review: input.state === "review", state: input.state,
+      receipt, event, runId: run.id, state: input.state,
     }), { flag: "wx", mode: 0o600 });
     return { receipt, id: task.id, revision: task.updatedAt, pending: true,
-      ...(input.state === "review" && { next: "Give the user the final delivery in this turn. Acceptance belongs to the user." }) };
+      ...(input.state === "deliver" && { next: "Give the user the final delivery in this turn. Acceptance belongs to the user." }) };
   }
   return { list, update, reconcile, maintain: store.maintain };
 }

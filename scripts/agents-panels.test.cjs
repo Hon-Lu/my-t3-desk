@@ -106,31 +106,30 @@ test("distinguish later undated additions and changes from an initial folder sca
 
 const first = { id: "r1", role: "assistant", text: "First response", createdAt: 1700000000000 };
 const second = { id: "r2", role: "assistant", text: "Second response", createdAt: "2026-01-01T12:03:00Z" };
-const input = { title: "Test delivery", state: "check" };
+const input = { title: "Test delivery", state: "active" };
 
-test("bookmark only completed replies, preserve earlier acceptance and ignore other replies", () => {
+test("bookmark only completed replies and close the whole task permanently", () => {
   const { model, ctx, messages, storage } = fixture();
   messages.push(first, { ...second, streaming: true }, { id: "u", role: "user", text: "Request" });
   assert.equal(model.latest(ctx.thread.id), first);
   assert.throws(() => model.change(ctx, input, "create", messages[1]), /completed reply/);
   assert.throws(() => model.change(ctx, input, "create", messages[2]), /completed reply/);
   const task = model.change(ctx, input, "create", first);
-  assert.equal(model.count(), 1);
+  assert.equal(model.count(), 0);
   assert.throws(() => model.change(ctx, input, "create", first), /already tracked/);
   const done = model.change(ctx, task, "accept");
   assert.equal(model.count(), 0);
   messages.splice(1, 1, second);
   assert.equal(model.count(), 0);
-  const update = model.change(ctx, done, "link", second);
-  assert.equal(model.count(), 1);
-  assert.equal(update.versions.length, 2);
-  assert.ok(update.versions[0].acceptedAt);
-  assert.equal(update.versions[1].acceptedAt, null);
-  assert.throws(() => model.change(ctx, done, "undo"), /has changed/);
-  const accepted = model.change(ctx, update, "accept");
-  const undone = model.change(ctx, accepted, "undo");
-  assert.ok(undone.versions[0].acceptedAt);
-  assert.equal(undone.versions[1].acceptedAt, null);
+  for (const change of ["link", "undo", "reopen", "review", "active", "remove", "accept"]) {
+    assert.throws(() => model.change(ctx, done, change, second), /closed/);
+  }
+  assert.equal(done.closedAt, done.versions[0].acceptedAt);
+  assert.deepEqual(model.tasks(ctx), [done]);
+  const next = model.change(ctx, input, "create", second);
+  assert.notEqual(next.id, done.id);
+  assert.equal(next.versions.length, 1);
+  assert.equal(next.versions[0].acceptedAt, null);
   assert.doesNotMatch(JSON.stringify([...storage]), /First response|Second response|Request/);
 });
 
@@ -169,23 +168,25 @@ test("tasks stay with the originating agent and thread even after a main chat ch
   ctx.agent.id = "another-agent";
   assert.equal(model.count(), 0);
   ctx.agent.id = "review";
-  assert.equal(model.count(), 1);
+  assert.equal(model.count(), 0);
   model.change(ctx, task, "remove");
   assert.equal(model.tasks(ctx).length, 0);
 });
 
 test("support lightweight manual tracking and explicit decision follow-up", () => {
-  const { model, ctx } = fixture();
+  const { model, ctx, messages } = fixture();
+  messages.push(first, second);
   const task = model.change(ctx, { ...input, state: "active" }, "create");
   assert.equal(model.count(), 0);
   assert.equal(task.versions.length, 0);
   const revised = model.change(ctx, task, "link", first);
-  assert.equal(revised.state, "check");
+  assert.equal(model.phase(revised), "replied");
   const ask = model.change(ctx, { title: "Who decides?", state: "ask" }, "create", second);
-  assert.equal(model.count(), 2);
-  const active = model.change(ctx, ask, "active");
   assert.equal(model.count(), 1);
-  assert.equal(model.change(ctx, active, "review").state, "check");
+  const active = model.change(ctx, ask, "active");
+  assert.equal(model.count(), 0);
+  assert.equal(model.phase(active), "replied");
+  assert.equal(model.change(ctx, active, "accept").state, "done");
   ctx.thread = null;
   assert.throws(() => model.change(ctx, input, "create"), /Open an agent chat/);
   assert.equal(model.latest(null), null);
@@ -197,8 +198,8 @@ test("panel labels and dates follow the UI language, including observed timestam
   assert.equal(zh.labels.memory, "记忆");
   assert.equal(zh.labels.tasks, "任务");
   assert.equal(zh.labels.instructions, "AGENTS.md");
-  assert.equal(zh.status.check, "待验收");
-  assert.equal(en.status.check, "For review");
+  assert.deepEqual(Object.values(en.status), ["Needs you", "Replied", "Working", "Accepted"]);
+  assert.deepEqual(Object.values(zh.status), ["需要你处理", "已回复", "工作中", "已验收"]);
   assert.equal(zh.relative(0, true), "");
   assert.equal(zh.relative(at), "2 分钟前");
   assert.equal(zh.relative(at, true), "2 分钟前发现");
@@ -212,7 +213,8 @@ test("task states, source titles and memory receipts survive a language switch",
   api.locale = () => locale;
   messages.push(first);
   const handoff = model.change(ctx, { title: "Accepted", state: "check" }, "create", first);
-  assert.equal(handoff.state, "check");
+  assert.equal(handoff.state, "active");
+  assert.equal(model.phase(handoff), "replied");
   assert.equal(handoff.threadTitle, "Friday checks");
   assert.equal(handoff.title, "Accepted");
   assert.throws(() => model.change(ctx, input, "create", first), /已在跟踪/);
@@ -228,13 +230,14 @@ test("task states, source titles and memory receipts survive a language switch",
 });
 
 // Model a detachable native surface without adding a browser dependency.
-function dock(t) {
+function dock(t, taskActivity, taskTrial) {
   class Element extends EventTarget {
     constructor(tag) {
       super();
       this.tag = tag;
       this.children = [];
       this.scrollTop = 0;
+      this.style = { setProperty(name, value) { this[name] = value; } };
     }
     append(...items) {
       for (const item of items) if (item instanceof Element) item.parentNode = this;
@@ -243,6 +246,12 @@ function dock(t) {
     replaceChildren(...items) { this.children = []; this.append(...items); }
     remove() { this.parentNode.children = this.parentNode.children.filter((n) => n !== this); }
     setAttribute(key, value) { this[key] = value; }
+    getAttribute(key) { return this[key] ?? null; }
+    get nextElementSibling() {
+      const items = this.parentNode.children;
+      return items[items.indexOf(this) + 1];
+    }
+    scrollIntoView(options) { this.scrolled = options; }
     removeAttribute(key) { delete this[key]; }
     contains(el) { return this === el || this.children.some((child) => child.contains?.(el)); }
     get textContent() { return this.children.map((n) => n.textContent ?? n).join(""); }
@@ -254,7 +263,26 @@ function dock(t) {
         if (match) return match;
       }
     }
-    focus() {}
+    querySelectorAll(selector) {
+      const children = this.children.filter(child => child instanceof Element);
+      return children.flatMap(child => [
+        ...(selector === "[data-mta-branch]" && child["data-mta-branch"] ? [child] : []),
+        ...(selector.startsWith(".") && child.classList.contains(selector.slice(1)) ? [child] : []),
+        ...child.querySelectorAll(selector),
+      ]);
+    }
+    getBoundingClientRect() {
+      if (this.hidden) return { top: 0, bottom: 0 };
+      const index = host.querySelectorAll("[data-mta-branch]").indexOf(this);
+      const top = index < 0 ? 0 : (index + 1) * 32 - host.find("mta-p-content").scrollTop;
+      return { top, bottom: top + (index < 0 ? 360 : 32) };
+    }
+    get classList() {
+      return { contains: value => this.className?.split(" ").includes(value),
+        add: value => { this.className += " " + value; },
+        remove: value => { this.className = this.className.split(" ").filter(c => c !== value).join(" "); } };
+    }
+    focus() { doc.activeElement = this; }
     select() {}
     click() { this.dispatchEvent(new Event("click")); }
   }
@@ -268,7 +296,7 @@ function dock(t) {
   const f = fixture(), actions = [];
   f.ctx.agent.path = "D:/Home";
   Object.assign(f.api, {
-    memories: async () => sources, read: async () => "# Instructions",
+    taskActivity, taskTrial, memories: async () => sources, read: async () => "# Instructions",
     changed() {}, toast: (message) => actions.push(message), close: (reason) => actions.push(reason),
     popup: async (_, trigger, agent, items) => items.find((i) => i.id === "ask").run(),
   });
@@ -281,6 +309,1601 @@ function dock(t) {
   const show = (kind) => panels.render(host, kind);
   return { ...f, panels, show, host, actions };
 }
+
+function historyDock(t, activity) {
+  const f = dock(t, activity), { ctx, api, messages, model, host, show } = f;
+  ctx.threads = [ctx.thread];
+  messages.push(first, second);
+  const task = model.change(ctx, model.change(ctx, input, "create", first), "link", second);
+  messages.length = 0; // Native snapshots keep only the recent window.
+  const rows = [], requests = [], listeners = new Set();
+  const atoms = {
+    full: { projection: { visibleTurnItems: rows } }, history: { hasMoreHistory: true },
+    status: "ready", error: null,
+  };
+  const native = {
+    detail: { threadAtom: () => "full", quietThreadAtom: () => "quiet", historyAtom: () => "history",
+      statusAtom: () => "status", errorAtom: () => "error" },
+    registry: {
+      get: key => atoms[key],
+      subscribe(key, fn) {
+        const listener = () => fn(atoms[key]);
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    },
+    threadCommands: { loadEarlierHistory: "earlier" },
+  };
+  const row = message => ({ sourceThreadId: "chat", visibility: "local", item: {
+    type: "assistant_message", threadId: "chat", messageId: message.id, status: "completed", text: message.text,
+  } });
+  api.run = async (op, args, env) => {
+    requests.push([op, args, env]);
+    rows.push(row(args.throughEntryId === second.id ? second : first));
+    return { _tag: "loaded" };
+  };
+  api.taskReplies = require("../src/agents/replies.cjs").createTaskReplies(native, api);
+  const settle = async () => { await new Promise(resolve => setImmediate(resolve)); show("tasks"); };
+  const open = () => { show("tasks"); host.find(input.title).click(); };
+  const publish = () => listeners.forEach(fn => fn());
+  return { ...f, task, rows, requests, listeners, atoms, row, settle, open, publish };
+}
+
+function pagedHistory(t, count = 19) {
+  const { taskFamily } = require("../src/agents/activity.cjs");
+  const { revision, taskKey } = require("../src/agents/journal.cjs");
+  const f = historyDock(t, { sync() {}, version: 1, read: task =>
+    taskFamily(task, task.runs, [], { runs: [] }, new Set(), () => false) });
+  const { ctx, api, task, rows, row, requests } = f;
+  const replies = Array.from({ length: count }, (_, i) => ({
+    ...first, id: "m" + (i + 1), runId: "run" + (i + 1), text: "Result " + (i + 1) + "\n\nFull answer",
+  }));
+  task.versions = replies.map((m, i) => ({ id: m.id, rev: revision(m.text), at: i + 1, acceptedAt: null }));
+  task.runs = replies.map((m, i) => ({ id: m.runId, version: i + 1, at: i + 1 }));
+  task.runId = task.runs.at(-1).id;
+  api.store(taskKey(ctx.agent.id, ctx.environmentId), [task]);
+  api.run = async (_, args) => {
+    requests.push(args.throughEntryId);
+    const reply = replies.find(r => r.id === args.throughEntryId);
+    assert.equal(args.runId, reply.runId);
+    rows.push(row(reply));
+    return { _tag: "loaded" };
+  };
+  return { ...f, replies };
+}
+
+test("expanding a paged round fetches just its missing prompts without linking them as replies", async t => {
+  const { taskFamily, roundDetails } = require("../src/agents/activity.cjs");
+  const projection = { runs: [], visibleTurnItems: [] };
+  const activity = { sync() {}, version: 1, read: task => taskFamily(task, task.runs, [], projection, new Set(), () => false),
+    details: (_, rounds) => roundDetails(projection, "chat", rounds) };
+  const { task, api, ctx, host, messages, requests, open, settle, atoms, model } = historyDock(t, activity);
+  atoms.full.projection = projection;
+  messages.push(first, second);
+  const record = (id, version) => ({ id, version, at: 1000,
+    history: { start: 1000, end: 121000, status: "completed", userMessageId: "ask-" + id } });
+  task.runs = [record("early", 1), record("last", 1), record("newest", 2)];
+  api.store(JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]), [task]);
+  api.run = async (_, { throughEntryId, runId }) => {
+    requests.push([throughEntryId, runId]);
+    projection.visibleTurnItems.push({ visibility: "local", sourceThreadId: "chat", item: {
+      type: "user_message", threadId: "chat", status: "completed", inputIntent: "turn_start", createdBy: "user",
+      creationSource: "web", messageId: throughEntryId, runId, text: "Request " + runId } });
+    return { _tag: "loaded" };
+  };
+  open();
+  await settle();
+  assert.deepEqual(requests, []);
+  assert.match(host.find("Round 1").textContent, /2m/);
+  host.find("Round 1").click();
+  await settle();
+  assert.deepEqual(requests, [["ask-last", "last"], ["ask-early", "early"]]);
+  assert.match(host.textContent, /YouRequest last.*Earlier runs.*Request early.*Completed/);
+  assert.doesNotMatch(host.textContent, /Unavailable/);
+  host.find("Round 1").click();
+  host.find("Round 1").click();
+  await settle();
+  assert.equal(requests.length, 2);
+  assert.equal(model.reply(task).id, second.id);
+  assert.deepEqual(model.tasks(ctx), [task]);
+});
+
+test("work history fills the visible gap once and shares excerpts with previous versions", async t => {
+  const { open, settle, messages, host, replies, requests, listeners } = pagedHistory(t);
+  messages.push(...replies.slice(0, 11), ...replies.slice(17));
+  open();
+  await settle();
+  assert.deepEqual(requests, ["m17"]);
+  assert.match(host.find("Round 17").textContent, /Result 17/);
+  host.find("Show earlier rounds").click();
+  await settle();
+  assert.deepEqual(requests, ["m17", "m16", "m15", "m14", "m13", "m12"]);
+  host.find("Previous versions").click();
+  await settle();
+  for (let i = 12; i <= 17; i++) {
+    assert(host.find("Round " + i).textContent.includes("Result " + i));
+    assert(host.find("Read reply v" + i).textContent.includes("Result " + i));
+  }
+  assert(!host.find("mta-p-history").find("mta-p-markdown"));
+  host.find("Jump to reply v14").click();
+  await settle();
+  assert.match(host.find("mta-p-history").textContent, /Full answer/);
+  assert.equal(requests.length, 6);
+  host.find("Back to list").click();
+  assert.equal(listeners.size, 0);
+});
+
+test("either section can load ten visible entries without paging the older link or hidden rows", async t => {
+  const { open, settle, host, requests, replies, row, rows, api } = pagedHistory(t, 100);
+  const load = api.run;
+  api.run = async (...args) => {
+    const result = await load(...args);
+    if (args[1].throughEntryId === "m100") rows.push(row(replies[98]));
+    return result;
+  };
+  open();
+  await settle();
+  assert.deepEqual(requests, ["m100", "m98"]);
+  host.find("Work history · 100 rounds").click();
+  host.find("Previous versions").click();
+  await settle();
+  assert.deepEqual(requests, ["m100", "m98", "m97", "m96", "m95", "m94", "m93", "m92", "m91"]);
+  assert.match(host.find("Read reply v91").textContent, /Result 91/);
+  host.find("Work history · 100 rounds").click();
+  host.find("Show earlier rounds").click();
+  await settle();
+  assert.match(host.find("Round 91").textContent, /Result 91/);
+  assert.equal(requests.length, 9);
+});
+
+test("a jump takes priority and collapsing both sections drops queued previews", async t => {
+  const { open, settle, host, requests, api, rows, row, replies } = pagedHistory(t);
+  const load = api.run;
+  let finish;
+  api.run = async (op, args) => {
+    const id = args.throughEntryId;
+    if (id !== "m16" && id !== "m11") return load(op, args);
+    requests.push(id);
+    return new Promise(resolve => {
+      finish = () => {
+        rows.push(row(replies.find(r => r.id === id)));
+        resolve({ _tag: "loaded" });
+      };
+    });
+  };
+  open();
+  await settle();
+  host.find("Show earlier rounds").click();
+  await settle();
+  host.find("Jump to reply v11").click();
+  await settle();
+  assert.deepEqual(requests, ["m19", "m18", "m17", "m16"]);
+  finish();
+  await settle();
+  assert.deepEqual(requests.slice(4), ["m11"]);
+  host.find("Show fewer rounds").click();
+  host.find("Previous versions").click();
+  finish();
+  await settle();
+  assert.equal(requests.length, 5);
+  assert(!host.find("Round 16") && !host.find("Read reply v11"));
+});
+
+test("one failed excerpt does not block others and retry targets only that reply", async t => {
+  const { open, settle, host, requests, api, publish } = pagedHistory(t);
+  const load = api.run;
+  api.run = async (...args) => {
+    if (args[1].throughEntryId === "m18" && !requests.includes("m18")) {
+      requests.push("m18");
+      throw Error("Transient failure");
+    }
+    return load(...args);
+  };
+  open();
+  await settle();
+  publish();
+  await settle();
+  assert.deepEqual(requests, ["m19", "m18", "m17"]);
+  assert.match(host.find("Round 17").textContent, /Result 17/);
+  host.find("Round 18").click();
+  host.find("Retry loading reply").click();
+  await settle();
+  assert.deepEqual(requests, ["m19", "m18", "m17", "m18"]);
+  assert.match(host.find("Round 18").textContent, /Result 18/);
+});
+
+test("opening previous versions fetches missing excerpts before a reply body is expanded", async t => {
+  const { host, show, model, messages, requests, listeners, task, settle } = historyDock(t);
+  show("tasks");
+  await settle();
+  assert.equal(requests.length, 0);
+  host.find(input.title).click();
+  assert.match(host.textContent, /Loading original reply/);
+  assert(!host.find("Accept task…"));
+  await settle();
+  assert.deepEqual(requests, [["earlier", { threadId: "chat", throughEntryId: "r2", detach: true }, "local"]]);
+  assert(host.find("Accept task…"));
+  assert.match(host.textContent, /Second response/);
+  assert.doesNotMatch(host.textContent, /First response/);
+  host.find("Previous versions").click();
+  await settle();
+  assert.equal(requests.length, 2);
+  assert.match(host.find("Read reply v1").textContent, /First response/);
+  assert(!host.find("mta-p-history").find("mta-p-markdown"));
+  host.find("Read reply v1").click();
+  await settle();
+  assert.match(host.textContent, /First response/);
+  assert.equal(requests[1][1].throughEntryId, "r1");
+  host.find("Previous versions").click();
+  host.find("Previous versions").click();
+  await settle();
+  assert.equal(requests.length, 2);
+  assert.deepEqual(messages, []);
+  assert.equal(model.latest("chat"), undefined);
+  assert.equal(model.reply(task).text, second.text);
+  host.find("Back to list").click();
+  assert.equal(listeners.size, 0);
+});
+
+test("closed rows use verified timeline excerpts without starting a lookup or trusting foreign text", async t => {
+  const { messages, requests, rows, row, host, listeners, open, settle } = historyDock(t);
+  messages.push(second);
+  rows.push(row(first));
+  open();
+  const previous = () => host.find("Previous versions").click();
+  previous();
+  await settle();
+  assert.match(host.find("Read reply v1").textContent, /First response/);
+  assert(!host.find("mta-p-history").find("mta-p-markdown"));
+  for (const value of [{ ...row(first), visibility: "inherited" }, row({ ...first, text: "Edited" })]) {
+    previous();
+    rows[0] = value;
+    previous();
+    await settle();
+    assert.match(host.find("Read reply v1").textContent, /View reply/);
+  }
+  assert.equal(requests.length, 0);
+  previous();
+  assert.equal(listeners.size, 0);
+});
+
+test("a cold source chat waits for native history, reuses the restored page and validates at acceptance", async t => {
+  const { host, api, model, ctx, task, messages, atoms, publish, open, settle } = historyDock(t);
+  ctx.thread = { ...ctx.thread, id: "another" };
+  ctx.threads.push(ctx.thread);
+  const full = atoms.full;
+  atoms.full = null;
+  atoms.history = { loading: true, hasMoreHistory: false, gaps: [{}] };
+  const calls = [];
+  api.run = async (op, args) => {
+    calls.push(args);
+    messages.push(first, second);
+    return { _tag: "loaded" };
+  };
+  open();
+  await settle();
+  assert.equal(calls.length, 0);
+  atoms.full = full;
+  publish();
+  await settle();
+  assert.equal(calls.length, 0);
+  atoms.history.loading = false;
+  publish();
+  await settle();
+  assert.deepEqual(calls, [{ threadId: "chat", throughEntryId: "r2", detach: true }]);
+  host.find("Previous versions").click();
+  host.find("Read reply v1").click();
+  await settle();
+  assert.equal(calls.length, 1);
+  assert.match(host.textContent, /Second response.*First response/);
+  assert(host.find("Accept task…"));
+  messages[1] = { ...second, text: "Changed" };
+  assert.throws(() => model.change(ctx, task, "accept"), /source reply/);
+});
+
+test("already loaded timeline replies must still be local, completed, current and unchanged", async t => {
+  const { host, model, ctx, task, requests, rows, row, atoms, open, settle, publish } = historyDock(t);
+  const current = row(second);
+  current.item.runId = "work";
+  rows.push(current);
+  open();
+  await settle();
+  assert.equal(requests.length, 0);
+  assert(host.find("Accept task…"));
+  for (const change of [{ type: "user_message" }, { streaming: true }, { status: "failed" },
+    { textOmitted: true }, { text: "Edited" }, { threadId: "unrelated" }]) {
+    rows[0] = { ...current, item: { ...current.item, ...change } };
+    assert.equal(model.reply(task), null);
+  }
+  for (const change of [{ sourceThreadId: "foreign" }, { visibility: "inherited" }]) {
+    rows[0] = { ...current, ...change };
+    assert.equal(model.reply(task), null);
+  }
+  rows[0] = current;
+  atoms.full.projection.runs = [{ id: "work", status: "rolled_back" }];
+  publish();
+  await settle();
+  assert(!host.find("Accept task…"));
+  assert.throws(() => model.change(ctx, task, "accept"), /source reply/);
+  assert.equal(requests.length, 0);
+});
+
+test("history errors wait for explicit retry, and late results cannot start a new page after leaving", async t => {
+  const { api, atoms, host, listeners, open, settle, publish } = historyDock(t);
+  let calls = 0, finish;
+  api.run = async () => {
+    if (++calls === 1) throw Error("offline");
+    return new Promise(resolve => { finish = resolve; });
+  };
+  open();
+  await settle();
+  publish();
+  await settle();
+  assert.equal(calls, 1);
+  host.find("Retry loading reply").click();
+  await settle();
+  assert.equal(calls, 2);
+  assert.match(host.textContent, /Loading original reply/);
+  host.find("Previous versions").click();
+  host.find("Back to list").click();
+  atoms.history.hasMoreHistory = true;
+  finish({ _tag: "loaded" });
+  await settle();
+  assert.equal(calls, 2);
+  assert.equal(listeners.size, 0);
+  assert(host.find("Accept task…"));
+  assert(!host.find("Accept and close"));
+});
+
+test("missing history settles without polling, and a source outside this agent cannot be read", async t => {
+  const { api, ctx, task, host, atoms, row, rows, open, settle, publish, listeners, model } = historyDock(t);
+  let calls = 0;
+  api.run = async () => { calls++; return { _tag: "noop" }; };
+  open();
+  await settle();
+  publish();
+  await settle();
+  assert.equal(calls, 1);
+  assert.doesNotMatch(host.textContent, /Loading original reply/);
+  assert(!host.find("Accept task…"));
+  rows.push(row(second));
+  atoms.history.hasMoreHistory = false;
+  publish();
+  await settle();
+  assert(host.find("Accept task…"));
+  ctx.threads = [];
+  assert.equal(model.reply(task), null);
+  api.taskReplies.select(ctx, task, task.versions);
+  assert.equal(listeners.size, 0);
+  await settle();
+  assert.equal(calls, 1);
+});
+
+test("a deferred turn uses the linked run, while a stalled jump has a finite request budget", async t => {
+  const { api, ctx, model, task, atoms, rows, host, open, settle, publish } = historyDock(t);
+  task.runs = [{ id: "work", at: 1, version: 2 }, { id: "follow-up", at: 2 }];
+  api.store(JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]), [task]);
+  atoms.history.hasMoreHistory = false;
+  rows.push({ item: { deferredWork: { deferredTurn: true }, runId: "work" } });
+  const calls = [];
+  api.run = async (_, args) => { calls.push(args); return { _tag: "loaded" }; };
+  open();
+  await settle();
+  assert.equal(calls[0].runId, "work");
+  assert.equal(calls[0].throughEntryId, second.id);
+  assert.equal(calls.length, 1);
+  assert(host.find("Retry loading reply"));
+  const count = calls.length;
+  publish();
+  await settle();
+  assert.equal(calls.length, count);
+  assert.equal(model.reply(task), null);
+});
+
+test("a late native update resolves a stalled lookup without blocking the other versions", async t => {
+  const { api, rows, row, open, settle, publish, host, requests } = historyDock(t);
+  const load = api.run;
+  api.run = async (...args) => args[1].throughEntryId === second.id ? { _tag: "loaded" } : load(...args);
+  open();
+  await settle();
+  rows.push(row(second));
+  publish();
+  await settle();
+  assert(host.find("Accept task…"));
+  host.find("Previous versions").click();
+  host.find("Read reply v1").click();
+  await settle();
+  assert.equal(requests.length, 1);
+  assert.match(host.textContent, /First response/);
+});
+
+test("tracking preview stays out of the task list, preserves receipts and yields to manual tracking", async t => {
+  const trial = { observe() {}, rows: [{ id: "b", user: "u", at: Date.now(), kind: "version", reason: "overlap" }] };
+  const { messages, storage, host, show, panels } = dock(t, undefined, trial);
+  messages.push({ id: "u", role: "user", text: "Follow-up request" }, first);
+  show("tasks");
+  await new Promise(resolve => setImmediate(resolve)); // Let the initial memory scan settle.
+  const saved = structuredClone(storage);
+  assert(!host.find("Tracking preview") && !host.find("mta-p-trial"));
+  host.find("About Tasks").click();
+  host.find("Tracking preview").click();
+  assert.match(host.find("mta-p-trial").textContent, /Would add a version.*Follow-up request/);
+  assert(!host.find("mta-p-tabs") && !host.find("mta-p-actions"));
+  assert.equal(panels.count(), 0);
+  assert(!panels.taskUnread());
+  host.find("Back to list").click();
+  assert(host.find("mta-p-tabs"));
+  host.find("About Tasks").click();
+  host.find("Tracking preview").click();
+  trial.rows = null;
+  show("tasks");
+  assert.match(host.textContent, /Preview unavailable/);
+  await panels.track(first);
+  assert(host.find("Track task") && !host.find("mta-p-trial"));
+  assert.deepEqual(storage, saved);
+});
+
+test("task details distinguish a new note from an earlier linked reply", t => {
+  const { api, ctx, model, messages, host, show } = dock(t);
+  messages.push(first);
+  const task = model.change(ctx, input, "create", first);
+  const key = JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]);
+  const update = changes => {
+    Object.assign(task, changes);
+    task.updatedAt++;
+    api.store(key, [task]);
+    show("tasks");
+  };
+  update({ state: "active", note: "Next steps\nTest RTL" });
+  host.find(input.title).click();
+  host.find("Task note").click();
+  const note = host.find("mta-p-task-note"), reply = host.find("mta-p-task-reply");
+  assert.match(note.textContent, /Task note.*Next steps\nTest RTL/);
+  assert(!note.find("mta-p-markdown"));
+  assert.match(reply.textContent, /Linked reply.*v1.*First response/);
+  assert.doesNotMatch(host.find("mta-p-meta").textContent, /v1/);
+  assert.equal(reply.find("mta-p-markdown").textContent, first.text);
+  update({ note: first.text });
+  assert(!host.find("mta-p-task-note") && !host.find("mta-p-task-reply"));
+  assert.match(host.find("mta-p-meta").textContent, /v1/);
+  assert.equal(host.textContent.split(first.text).length, 2);
+  update({ state: "ask", note: "Continue?", versions: [] });
+  assert.match(host.find("mta-p-task-note").textContent, /Question.*Continue\?/);
+  assert(!host.find("mta-p-task-reply"));
+  assert.match(host.textContent, /Waiting for a linked reply/);
+});
+
+test("replied and accepted notes fold, questions stay open, empty subagent sections disappear", t => {
+  const family = { rows: [], rounds: [], scope: "run" };
+  const { api, ctx, model, messages, host, show } = dock(t, { sync() {}, version: 1, read: () => family });
+  messages.push(first);
+  const task = model.change(ctx, input, "create", first);
+  const key = JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]);
+  const update = state => {
+    task.state = state;
+    task.note = "Wait for screenshots";
+    task.updatedAt++;
+    api.store(key, [task]);
+    show("tasks");
+  };
+  update("check");
+  host.find(input.title).click();
+  assert(!host.find("mta-p-family"));
+  assert(!host.find("mta-p-task-note").find("p"));
+  host.find("Task note").click();
+  assert.match(host.textContent, /Wait for screenshots/);
+  update("done");
+  assert.equal(host.find("Task note")["aria-expanded"], "false");
+  family.turn = { id: "working", status: "running" };
+  update("active");
+  assert.equal(host.find("Task note")["aria-expanded"], "true");
+  host.find("Task note").click();
+  assert.doesNotMatch(host.textContent, /Wait for screenshots/);
+  family.pending = true;
+  delete family.turn;
+  update("ask");
+  assert.match(host.textContent, /Loading subagents.*QuestionWait for screenshots/);
+  assert(!host.find("mta-p-task-note").find("button"));
+  family.pending = false;
+  family.failed = true;
+  update("check");
+  assert(host.find("Retry loading subagents"));
+});
+
+test("a confirmed candidate adds its actual run after preview, retaining prior acceptance", t => {
+  const candidate = { ...second, runId: "b" };
+  const activity = { sync() {}, version: 1, read: () => ({ rows: [] }),
+    candidate: (_, task) => task.state === "active" ? { number: 2, reply: candidate } : undefined };
+  const { api, ctx, model, messages, host, show } = dock(t, activity);
+  const earlier = { ...first, runId: "a" };
+  messages.push(earlier, candidate, { ...second, id: "other", text: "Later chat", runId: "c" });
+  const v1 = model.change(ctx, input, "create", earlier);
+  // Imported receipts from before task-level closure can include older acceptances.
+  const task = { ...v1, state: "active" };
+  task.versions[0].acceptedAt = task.updatedAt;
+  task.runId = "b";
+  task.runs.push({ id: "b", at: 2 });
+  task.note = "Next steps";
+  const cache = JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]);
+  api.store(cache, [task]);
+  show("tasks");
+  host.find(input.title).click();
+  assert.match(host.textContent, /Round 2 · Completed.*No delivery linked.*Second response/);
+  assert.doesNotMatch(host.textContent, /v2|Later chat/);
+  host.find("Add as new version…").click();
+  assert.match(host.textContent, /Add this reply as v2.*Second response.*task note will be cleared/);
+  host.find("Cancel").click();
+  assert.deepEqual(api.store(cache), [task]);
+  host.find("Add as new version…").click();
+  host.find("Add v2").click();
+  const [updated] = api.store(cache);
+  assert.equal(model.phase(updated), "replied");
+  assert(updated.versions[0].acceptedAt);
+  assert.equal(updated.versions[1].acceptedAt, null);
+  assert.equal(updated.versions[1].id, candidate.id);
+  assert.equal(updated.runId, "b");
+  assert.equal(updated.runs[1].version, 2);
+  assert.equal(updated.note, undefined);
+  assert(host.find("Accept task…"));
+  assert(!host.find("Mark ready for review"));
+  assert(!host.find("mta-p-delivery-prompt"));
+  assert.doesNotMatch(JSON.stringify(updated), /Second response|Later chat/);
+});
+
+test("ordinary chat is opt-in and an unverified delivery asks for a reply instead of guessing", t => {
+  const { api, ctx, model, messages, host, show, actions } = dock(t);
+  const current = { ...second, runId: "b" };
+  messages.push(first, current, { ...second, id: "user", role: "user" }, { ...second, id: "live", streaming: true },
+    { ...second, id: "foreign", threadId: "other" }, { ...second, id: "child", delegatedCompletion: {} });
+  const task = model.change(ctx, input, "create", first);
+  const cache = JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]);
+  assert.deepEqual(model.choices(ctx, task), [current]);
+  show("tasks");
+  host.find(input.title).click();
+  assert.doesNotMatch(host.textContent, /Second response|v2|No delivery|Link latest/);
+  host.find("Add version…").click();
+  host.find("Second response").click();
+  host.find("Choose another reply").click();
+  host.find("Second response").click();
+  messages[1] = { ...current, runId: "other" };
+  host.find("Add v2").click();
+  assert.match(actions.at(-1), /reply changed/);
+  assert.deepEqual(api.store(cache), [task]);
+  host.find("Cancel").click();
+  messages[1] = current;
+  task.manualLink = true;
+  task.updatedAt++;
+  api.store(cache, [task]);
+  show("tasks");
+  assert.match(host.textContent, /Delivery needs a reply.*could not be linked/);
+  assert(!host.find("Accept task…"));
+  host.find("Choose reply…").click();
+  host.find("Second response").click();
+  task.updatedAt++;
+  api.store(cache, [task]);
+  host.find("Add v2").click();
+  assert.match(actions.at(-1), /task has changed/);
+  assert.deepEqual(api.store(cache), [task]);
+  host.find("Cancel").click();
+  host.find("Choose reply…").click();
+  host.find("Second response").click();
+  host.find("Add v2").click();
+  assert.equal(api.store(cache)[0].manualLink, undefined);
+  assert.equal(api.store(cache)[0].runId, "b");
+  assert(host.find("Accept task…"));
+});
+
+test("Inbox prioritizes requests, lets both replies close directly, and still requires confirmation", t => {
+  const { ctx, messages, model, show, host, api } = dock(t);
+  messages.push(first, second);
+  const old = model.change(ctx, input, "create", first);
+  model.change(ctx, { title: "Question", state: "ask" }, "create");
+  model.change(ctx, { title: "Ordinary", state: "active" }, "create", second);
+  const cards = model.tasks(ctx);
+  cards.find(t => t.id === old.id).state = "check";
+  api.store(JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]), cards);
+  show("tasks");
+  assert.match(host.textContent, /Inbox3.*Needs you.*Question.*Replied/);
+  assert.doesNotMatch(host.textContent, /Ready for review|Set aside/);
+  assert.equal(host.querySelectorAll(".mta-p-accept").length, 2);
+  assert.equal(model.count(), 1);
+  host.find("Accept task…").click();
+  assert(host.find("Accept and close"));
+  host.find("Cancel").click();
+  assert.deepEqual(model.tasks(ctx), cards);
+  assert(!host.find("Mark ready for review"));
+  host.find("Back to list").click();
+  host.find(input.title).click();
+  host.find("Accept task…").click();
+  host.find("Accept and close").click();
+  assert(!host.find(input.title));
+  assert.equal(model.count(), 1);
+  host.find("Accepted").click();
+  host.find(input.title).click();
+  assert.match(host.textContent, /Accepted.*First response/);
+  assert(host.find("Open original chat"));
+  for (const key of ["Reopen", "Undo acceptance", "Follow up in chat", "Stop tracking", "Add version…", "Accept task…"])
+    assert(!host.find(key), key);
+});
+
+test("confirmation is cancelled when a follow-up starts and never revives when the run ends", t => {
+  let family = { scope: "run", rows: [] };
+  const activity = { sync() {}, version: 1, read: () => family };
+  const { ctx, messages, model, show, host } = dock(t, activity);
+  messages.push(first);
+  model.change(ctx, input, "create", first);
+  show("tasks");
+  host.find(input.title).click();
+  host.find("Accept task…").click();
+  assert(host.find("Accept and close"));
+  family = { ...family, turn: { status: "running", followup: true } };
+  activity.version++;
+  show("tasks");
+  assert(!host.find("Accept and close"));
+  delete family.turn;
+  activity.version++;
+  show("tasks");
+  assert(!host.find("Accept and close"));
+  assert(host.find("Accept task…"));
+});
+
+test("100 deliveries show 3 + 7 rounds and 1 + 9 replies, only loading the selected bodies", t => {
+  const { taskFamily } = require("../src/agents/activity.cjs");
+  const workers = [];
+  const activity = { sync() {}, version: 1, read: task => taskFamily(task, task.runs, workers, null, new Set(), () => false) };
+  const { ctx, messages, model, api, show, host } = dock(t, activity);
+  const seen = [];
+  api.taskReplies = { release() {}, select(_ctx, _task, versions) { seen.push(versions.map(v => v.id)); } };
+  const task = model.change(ctx, input, "create", { ...first, runId: "one" });
+  for (let n = 1; n <= 100; n++) messages.push({ ...first, id: "m" + n });
+  task.versions = messages.map((m, i) => ({ ...task.versions[0], id: m.id, at: i + 1 }));
+  task.runs = task.versions.map((v, i) => ({ id: "r" + i, at: v.at, version: i + 1 }));
+  task.runId = "r99";
+  api.store(JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]), [task]);
+  show("tasks");
+  host.find(input.title).click();
+  const timeline = () => host.find("mta-p-timeline").textContent;
+  assert.deepEqual(seen.at(-1), ["m100"]);
+  assert.equal(timeline().match(/Round /g).length, 3);
+  host.find("Show earlier rounds").click();
+  assert.equal(timeline().match(/Round /g).length, 10);
+  assert.match(timeline(), /Round 91/);
+  assert.doesNotMatch(timeline(), /Round 90/);
+  assert(host.find("See the original chat for older rounds."));
+  const previous = () => host.find("Previous versions");
+  previous().click();
+  assert.deepEqual(seen.at(-1), ["m100"]);
+  const list = host.find("mta-p-history");
+  assert(!list.find("mta-p-markdown"));
+  for (let n = 91; n <= 99; n++) assert(list.find("Read reply v" + n));
+  assert(!list.find("Read reply v90") && !list.find("Read reply v100"));
+  assert(list.find("See the original chat for older replies."));
+  previous().click();
+  const jump = n => host.find("Jump to reply v" + n).click();
+  jump(93);
+  assert.equal(previous()["aria-expanded"], "true");
+  assert.deepEqual(seen.at(-1), ["m93", "m100"]);
+  assert.equal(document.activeElement, host.find("Read reply v93"));
+  assert.equal(document.activeElement.getBoundingClientRect().top, 12);
+  assert.equal(document.activeElement["aria-expanded"], "true");
+  assert.equal(host.find("Read reply v92")["aria-expanded"], "false");
+  assert(host.find("mta-p-history").find("mta-p-markdown"));
+  jump(93);
+  assert.equal(document.activeElement["aria-expanded"], "true");
+  jump(91);
+  assert.equal(document.activeElement, host.find("Read reply v91"));
+  assert.equal(host.find("Read reply v93")["aria-expanded"], "false");
+  assert.deepEqual(seen.at(-1), ["m91", "m100"]);
+  jump(100);
+  assert.equal(document.activeElement, host.find("mta-p-reply-head"));
+  assert.equal(document.activeElement.getBoundingClientRect().top, 12);
+  assert.equal(host.find("Read reply v91")["aria-expanded"], "true");
+  workers.push({ key: "ask", nodeId: "ask", runId: "r9", title: "Pinned", depth: 0, status: "approval" });
+  activity.version++;
+  show("tasks");
+  jump(10);
+  assert.match(host.textContent, /Read-only.*Linked reply · v10.*First response/);
+  assert.equal(document.activeElement, host.find("mta-p-task-label"));
+  assert.deepEqual(seen.at(-1), ["m10"]);
+  host.find("Back to task").click();
+  assert.equal(host.find("Read reply v91")["aria-expanded"], "true");
+  assert.equal(model.tasks(ctx)[0].versions.length, 100);
+});
+
+test("user disclosures animate both ways, clean up interrupted exits and honor reduced motion", t => {
+  const { ctx, messages, model, host, show, api, actions } = dock(t);
+  const animations = [];
+  let reduced = false;
+  window.matchMedia = () => ({ matches: reduced });
+  globalThis.getComputedStyle = () => ({ opacity: "1", transform: "none" });
+  t.after(() => { delete globalThis.getComputedStyle; });
+  const element = host.constructor.prototype;
+  element.querySelector = function () { return this.find("svg"); };
+  Object.defineProperty(element, "childNodes", { get() { return this.children; } });
+  element.getBoundingClientRect = function () { return { height: this.hidden || !this.children.length ? 0 : 80 }; };
+  element.animate = function (frames) {
+    const animation = { target: this, frames, cancel() { this.cancelled = true; } };
+    if (frames[0].height) animations.push(animation);
+    return animation;
+  };
+  messages.push(first, second);
+  const task = model.change(ctx, model.change(ctx, input, "create", first), "link", second);
+  show("tasks");
+  host.find(input.title).click();
+  assert.equal(animations.length, 0);
+  host.find("Previous versions").click();
+  assert.deepEqual(animations[0].frames.map(f => f.height), ["0px", "80px"]);
+  // Background history updates are grouped until the fold finishes.
+  let updates = 0;
+  api.changed = () => updates++;
+  api.taskReplies = { version: 1, select() {}, release() {} };
+  show("tasks");
+  api.taskReplies.version++;
+  show("tasks");
+  assert(!animations[0].cancelled);
+  assert.equal(updates, 0);
+  animations[0].onfinish();
+  assert.equal(updates, 1);
+  show("tasks");
+  host.find("Read reply v1").click();
+  animations[1].onfinish();
+  host.find("Read reply v1").click();
+  const exit = animations[2];
+  assert.deepEqual(exit.frames.map(f => f.height), ["80px", "0px"]);
+  assert(exit.target.inert && exit.target.find("mta-p-markdown"));
+  host.find("Read reply v1").click();
+  assert(exit.cancelled && !exit.target.inert && !exit.target.children.length);
+  assert.equal(host.find("Read reply v1")["aria-expanded"], "true");
+  task.updatedAt++;
+  api.store(JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]), [task]);
+  show("tasks");
+  assert(animations.at(-1).cancelled);
+  assert.equal(animations.length, 4);
+  reduced = true;
+  host.find("Read reply v1").click();
+  assert(!host.find("mta-p-history").find("mta-p-markdown"));
+  reduced = false;
+  host.find("Previous versions").dispatchEvent(Object.assign(new Event("click"), { detail: 0 }));
+  assert.equal(host.find("Previous versions")["aria-expanded"], "false");
+  assert.equal(animations.length, 4);
+  assert.deepEqual(actions, []);
+});
+
+test("round and version selections stay independent, can both close, and survive refresh and remount", t => {
+  const { taskFamily } = require("../src/agents/activity.cjs");
+  const activity = { sync() {}, version: 1, read: task => taskFamily(task, task.runs, [], null, new Set(), () => false) };
+  const { ctx, messages, model, api, show, host, panels } = dock(t, activity);
+  messages.push(...[1, 2, 3, 4].map(n => ({ ...first, id: "msg" + n, runId: "run" + n,
+    createdAt: first.createdAt + n, text: "Delivery " + n })));
+  let task = model.change(ctx, input, "create", messages[0]);
+  for (const message of messages.slice(1)) task = model.change(ctx, task, "link", message);
+  const snapshot = model.tasks(ctx);
+  let loaded;
+  api.taskReplies = { release() {}, select(_ctx, _task, versions) { loaded = versions.map(v => v.id); } };
+  show("tasks");
+  host.find(input.title).click();
+  const click = label => host.find(label).click();
+  const active = cls => host.querySelectorAll(cls).filter(el => el["aria-expanded"] === "true").map(el => el.title);
+  const check = (round, version) => {
+    assert.deepEqual(active(".mta-p-round-head"), round ? ["Round " + round] : []);
+    assert.deepEqual(active(".mta-p-read-old"), version ? ["Read reply v" + version] : []);
+    assert.deepEqual(loaded, version ? ["msg" + version, "msg4"] : ["msg4"]);
+  };
+  click("Round 4");
+  click("Previous versions");
+  click("Read reply v3");
+  check(4, 3);
+  click("Read reply v1");
+  check(4, 1);
+  click("Round 3");
+  check(3, 1);
+  click("Jump to reply v2");
+  check(3, 2);
+  click("Previous versions");
+  check(3, null);
+  click("Previous versions");
+  check(3, 2);
+  panels.suspend();
+  show("tasks");
+  check(3, 2);
+  click("Read reply v2");
+  click("Round 3");
+  activity.version++;
+  show("tasks");
+  check(null, null);
+  assert.deepEqual(model.tasks(ctx), snapshot);
+});
+
+test("a live work reply occupies one slot, preserves the correct old version and never auto-links it", t => {
+  const { taskFamily } = require("../src/agents/activity.cjs");
+  const latest = { ...second, id: "new", runId: "current", text: "New unlinked answer" };
+  const activity = { sync() {}, version: 1, read: task => ({
+    ...taskFamily(task, task.runs, [], null, new Set(), () => false),
+    turn: { id: "current", status: "completed", reply: latest },
+  }), details: () => new Map([["current", { step: "Check the fallback", start: 1000, end: 126000,
+    request: "This thread's goal is already set. Do not call create_goal. Start working on it now: **Please check**\n<t3_context>ignore" }]]) };
+  const { ctx, model, api, messages, host, show } = dock(t, activity);
+  const task = model.change(ctx, input, "create", { ...first, runId: "r1" });
+  for (let i = 1; i <= 10; i++) messages.push({ ...first, id: "m" + i, runId: "r" + i });
+  task.versions = messages.map((m, i) => ({ ...task.versions[0], id: m.id, at: i + 1 }));
+  task.runs = task.versions.map((v, i) => ({ id: "r" + (i + 1), at: v.at, version: i + 1 }));
+  task.runs.push({ id: latest.runId, at: 11 });
+  task.runId = latest.runId;
+  task.state = "active";
+  messages.push(latest);
+  const cache = JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]);
+  api.store(cache, [task]);
+  show("tasks");
+  host.find(input.title).click();
+  assert.match(host.find("Round 11").textContent, /Check the fallback.*2m/);
+  host.find("Round 11").click();
+  assert.match(host.textContent, /Please check.*New unlinked answer.*Plan step/);
+  assert.doesNotMatch(host.textContent, /create_goal|t3_context/);
+  host.find("Jump to reply v10").click();
+  assert.equal(document.activeElement, host.find("Read reply v10"));
+  assert(host.find("Read reply v2") && !host.find("Read reply v1"));
+  assert.match(host.find("mta-p-task-reply").textContent, /Latest reply.*New unlinked answer/);
+  assert.match(host.find("mta-p-history").find("mta-p-markdown").textContent, /First response/);
+  assert.equal(host.find("Round 11")["aria-expanded"], "true");
+  assert.deepEqual(api.store(cache), [task]);
+});
+
+test("ordinary follow-ups update the reply without adding work rounds or bumping the last delivery", t => {
+  const { taskFamily } = require("../src/agents/activity.cjs");
+  const current = { ...second, runId: "chat-20", text: "One more question answered" };
+  const turn = { id: current.runId, status: "completed", followup: true, reply: current };
+  const children = [];
+  const activity = { sync() {}, version: 1, read: task => ({
+    ...taskFamily(task, [...task.runs, { id: turn.id, at: 500 }], children,
+      { runs: [{ id: turn.id, status: turn.status }] }, new Set(), () => false), turn,
+  }) };
+  const { ctx, messages, model, host, show } = dock(t, activity);
+  messages.push({ ...first, runId: "r1" }, current);
+  const task = model.change(ctx, input, "create", messages[0]);
+  show("tasks");
+  host.find(input.title).click();
+  assert.match(host.textContent, /Work history.*1 round.*Round 1.*v1.*Latest reply.*One more question answered/);
+  assert.doesNotMatch(host.textContent, /Round 2|Not delivered|v2/);
+  children.push({ key: "ask", nodeId: "agent", depth: 0, status: "approval", runId: turn.id });
+  activity.version++;
+  show("tasks");
+  assert.match(host.textContent, /Round 2/);
+  assert.equal(model.count(), 1);
+  assert(!host.find("Accept task…"));
+  children.length = 0;
+  activity.version++;
+  show("tasks");
+  host.find("Accept task…").click();
+  assert.match(host.textContent, /Keep v1.*latest reply stays in chat/);
+  host.find("Accept and close").click();
+  const [saved] = model.tasks(ctx);
+  assert.equal(saved.id, task.id);
+  assert.equal(saved.state, "done");
+  assert.deepEqual(saved.versions.map(v => v.id), [first.id]);
+});
+
+test("an unavailable newer reply opens the source instead of confirming the older version", t => {
+  const activity = { sync() {}, version: 1, read: () => ({
+    unverified: true, rows: [], turn: { status: "completed", followup: true },
+  }) };
+  const { ctx, messages, model, host, show } = dock(t, activity);
+  messages.push(first);
+  const task = model.change(ctx, input, "create", first);
+  show("tasks");
+  host.find("Accept task…").click();
+  assert.match(host.textContent, /Verify the latest reply/);
+  assert(host.find("mta-p-actions").find("Open original chat"));
+  assert(!host.find("Accept and close"));
+  assert.throws(() => model.change(ctx, task, "accept"), /source reply/);
+  assert.deepEqual(model.tasks(ctx), [task]);
+});
+
+test("a long run of retries shares one round, loads only visible details and keeps other deliveries in reach", t => {
+  const { taskFamily } = require("../src/agents/activity.cjs");
+  let loaded;
+  const activity = { sync() {}, version: 1,
+    read: task => taskFamily(task, task.runs, [], { runs: [{ id: "end", startedAt: 1, status: "completed" }] },
+      new Set(), () => false),
+    details: (_, runs) => {
+      loaded = runs.map(run => run.id);
+      return new Map(runs.map(run => [run.id, { step: "Step " + run.id }]));
+    } };
+  const { api, ctx, model, messages, host, show } = dock(t, activity);
+  messages.push({ ...first, runId: "start" }, { ...second, runId: "end" });
+  const task = model.change(ctx, model.change(ctx, input, "create", messages[0]), "link", messages[1]);
+  task.runs.splice(1, 0, ...Array.from({ length: 100 }, (_, n) => ({ id: "retry" + n, version: 2, at: n + 2 })));
+  api.store(JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]), [task]);
+  show("tasks");
+  host.find(input.title).click();
+  assert.deepEqual(loaded, ["end", "start"]);
+  assert.match(host.textContent, /Work history.*2 rounds.*Round 2Step end.*v2.*Round 1Step start.*v1/);
+  assert(!host.find("Show earlier rounds"));
+  host.find("Round 2").click();
+  assert.equal(host.querySelectorAll(".mta-p-run").length, 9);
+  assert.equal(loaded.length, 11);
+  assert.match(host.textContent, /Step retry99.*Step retry91.*original chat for earlier runs/);
+  assert.doesNotMatch(host.textContent, /Step retry90/);
+  host.find("Jump to reply v1").click();
+  assert.equal(document.activeElement, host.find("Read reply v1"));
+  host.find("Round 1").click();
+  assert(!host.find("mta-p-run"));
+  assert.deepEqual(loaded, ["end", "start"]);
+  assert.deepEqual(model.tasks(ctx), [task]);
+});
+
+test("upgrading a review card quietly preserves read status but a new delivery still lights Inbox", () => {
+  const { ctx, api, model } = fixture();
+  const key = JSON.stringify(["task-seen-v1", ctx.environmentId, ctx.agent.id]);
+  const old = { id: "card", state: "check", runId: "run", updatedAt: 1, versions: [] };
+  api.store(key, [{ id: old.id, at: 1, stage: "check", run: old.runId, read: true, category: "inbox" }]);
+  assert.equal(model.taskUpdates(ctx, [old]).size, 0);
+  assert.deepEqual([...model.taskUpdates(ctx, [{ ...old, updatedAt: 2 }])], ["inbox"]);
+});
+
+test("Tasks tracks revisions per agent, clears only the visible list and keeps counts separate", t => {
+  const { api, ctx, host, panels, show } = dock(t);
+  const key = JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]);
+  const active = { id: "a", title: "Verify", threadId: "chat", state: "active", versions: [], updatedAt: 1 };
+  const review = { ...active, id: "b", title: "Decide", state: "ask" };
+  const accepted = { ...active, id: "c", title: "Ship", state: "done", updatedAt: Date.now() };
+  const dot = name => !!host.find(name)?.find("mta-p-dot");
+  const sync = (...rows) => {
+    api.store(key, rows);
+    panels.observe(ctx);
+    show("tasks");
+  };
+  show("tasks");
+  sync(active);
+  assert(dot("Working"));
+  assert.match(host.find("Working")["aria-label"], /1.*Unread/);
+  sync(active, review, accepted);
+  assert(!dot("Inbox") && dot("Working") && dot("Accepted"));
+  host.find("Working").click();
+  assert(!dot("Working") && dot("Accepted"));
+  host.find("Inbox").click();
+  active.updatedAt++;
+  sync(active, review, accepted);
+  assert(dot("Working") && dot("Accepted"));
+  host.find("Accepted").click();
+  assert(!dot("Accepted") && dot("Working"));
+  host.find("Working").click();
+  active.updatedAt++;
+  sync(active, review, accepted);
+  assert(!panels.taskUnread());
+  host.find("Verify").click();
+  active.updatedAt++;
+  review.updatedAt++;
+  sync(active, review, accepted);
+  assert(panels.taskUnread());
+  host.find("Back to list").click();
+  assert(dot("Inbox") && !dot("Working"));
+  document.hidden = true;
+  active.updatedAt++;
+  sync(active, review, accepted);
+  assert(dot("Inbox") && dot("Working"));
+  document.hidden = false;
+  window.dispatchEvent(new Event("focus"));
+  assert(!dot("Working") && dot("Inbox"));
+  sync(active, accepted);
+  assert(!panels.taskUnread());
+  assert.deepEqual(api.store(key), [active, accepted]);
+});
+
+test("existing cards are baselined once and another window cannot mark a newer update read", () => {
+  const { ctx, api, model } = fixture();
+  const old = { id: "a", state: "active", updatedAt: 100, versions: [] };
+  const fresh = { ...old, updatedAt: 101 };
+  assert.equal(model.taskUpdates(ctx, [old]).size, 0);
+  const other = createPanelModel(api);
+  assert(other.taskUpdates(ctx, [fresh]).has("active"));
+  model.taskUpdates(ctx, [old], "active");
+  assert(other.taskUpdates(ctx, [fresh]).has("active"));
+  assert.equal(other.taskUpdates(ctx, [fresh], "active").size, 0);
+  assert.equal(model.taskUpdates(ctx, [fresh]).size, 0);
+  const done = { ...fresh, updatedAt: Date.now(), state: "done" };
+  assert.deepEqual([...model.taskUpdates(ctx, [done])], ["done"]);
+  assert.equal(other.taskUpdates({ ...ctx, environmentId: "away" }, [done]).size, 0);
+  assert.equal(other.taskUpdates({ ...ctx, agent: { id: "other" } }, [done]).size, 0);
+  assert.deepEqual([...other.taskUpdates(ctx, [done])], ["done"]);
+  assert.equal(other.taskUpdates(ctx, [{ ...done, updatedAt: 10 }]).size, 0);
+});
+
+test("upgrading child-based receipts does not light old history or clear genuine unread cards", () => {
+  const { ctx, api, model } = fixture();
+  const items = [{ id: "a", state: "active", updatedAt: 1, versions: [] },
+    { id: "b", state: "check", updatedAt: 1, versions: [] }];
+  const key = JSON.stringify(["task-seen-v1", ctx.environmentId, ctx.agent.id]);
+  api.store(key, [{ id: "a", at: 1, category: "active", read: true, signals: ["thread"] },
+    { id: "b", at: 1, category: "inbox", read: false, signals: ["thread"] }]);
+  const signals = ["old-1", "old-2", "completed"];
+  api.taskActivity = { read: () => ({ signals }) };
+  assert.deepEqual([...model.taskUpdates(ctx, items)], ["inbox"]);
+  assert.equal(model.taskUpdates(ctx, items, "inbox").size, 0);
+  signals.push("new");
+  assert.deepEqual([...model.taskUpdates(ctx, items)], ["active", "inbox"]);
+});
+
+test("hydration, answered requests and removed branches do not leave false alerts", () => {
+  const { ctx, api, model } = fixture();
+  const task = { id: "a", state: "active", updatedAt: 1, versions: [] };
+  let signals;
+  api.taskActivity = { read: () => ({ signals }) };
+  const observe = viewed => model.taskUpdates(ctx, [task], viewed).has("active");
+  assert(!observe());
+  signals = ["one", "two"];
+  assert(!observe());
+  signals.push("approval:two");
+  assert(observe());
+  assert(!observe("active"));
+  signals.pop();
+  assert(!observe());
+  signals.pop();
+  assert(!observe());
+  signals.push("completed");
+  assert(observe());
+});
+
+test("a full receipt store keeps the current window's reads in memory", () => {
+  const { ctx, api, model } = fixture();
+  const task = { id: "a", state: "active", updatedAt: 1, versions: [] };
+  assert.equal(model.taskUpdates(ctx, [task]).size, 0);
+  const read = api.store;
+  api.store = (key, value) => {
+    if (value) throw new Error("Quota exceeded");
+    return read(key);
+  };
+  task.updatedAt++;
+  assert(model.taskUpdates(ctx, [task]).has("active"));
+  assert.equal(model.taskUpdates(ctx, [task], "active").size, 0);
+  assert.equal(model.taskUpdates(ctx, [task]).size, 0);
+});
+
+test("a second window with a lagging subagent feed cannot replay a dismissed alert", () => {
+  const { ctx, api } = fixture();
+  const task = { id: "a", state: "active", updatedAt: 1, versions: [] };
+  function windowWith(signals) {
+    const model = createPanelModel({ ...api, taskActivity: { read: () => ({ signals }) } });
+    return viewed => model.taskUpdates(ctx, [task], viewed).has("active");
+  }
+  const signals = ["one"];
+  const live = windowWith(signals), lagging = windowWith(["one"]);
+  assert(!live());
+  assert(!lagging());
+  signals.push("user_input:one");
+  assert(live());
+  assert(!live("active"));
+  assert(!lagging());
+  assert(!live());
+  signals.pop();
+  assert(!live());
+  signals.push("user_input:one");
+  assert(live());
+});
+
+test("a nested request stays visible on a collapsed task and remounting preserves the tree", t => {
+  const children = [
+    { key: "build", depth: 0, title: "Build", status: "completed", childId: "child" },
+    { key: "tests", depth: 1, title: "Checks", status: "user_input", readOnly: true, text: "Private progress" },
+  ];
+  let signals = ["initial"], opened;
+  const { ctx, messages, host, model, storage, panels: tree } = dock(t, {
+    sync() {}, version: 0, read: card => ({ rows: children, scope: card.runId ? "run" : "chat", signals }),
+    open: (_, card, id) => { opened = [card.id, id]; },
+  });
+  const reply = { ...first, runId: "run" };
+  messages.push(reply);
+  const task = model.change(ctx, { state: "active", title: "Review a feature" }, "create", reply);
+  assert.equal(task.runId, "run");
+  tree.render(host, "tasks");
+  signals.push("needs-input");
+  tree.observe(ctx);
+  tree.render(host, "tasks");
+  assert(host.find("Needs you") || host.textContent.includes("Needs you"));
+  assert(!host.find("Working").find("mta-p-dot"));
+  assert.match(host.find("mta-p-branch").textContent, /1 direct.*1 nested.*Needs input/);
+  host.find("mta-p-branch").click();
+  host.find("Checks · Needs input").click();
+  assert.match(host.textContent, /Read-only.*Private progress/);
+  host.find("mta-p-fold").click();
+  assert.doesNotMatch(host.textContent, /Private progress/);
+  assert.match(host.find("mta-p-branch").textContent, /Needs input/);
+  tree.suspend();
+  tree.render(host, "tasks");
+  assert(host.find("mta-p-fold"));
+  assert(host.find("Build · Needs input"));
+  host.find("mta-p-fold").click();
+  host.find("Build · Completed").click();
+  host.find("Open subagent chat").click();
+  assert.deepEqual(opened, [task.id, "child"]);
+  host.find("Review a feature").click();
+  assert(host.find("mta-p-branch"));
+  assert(!JSON.stringify([...storage.values()]).includes("Private progress"));
+  delete task.runId;
+  storage.set(JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]), [task]);
+  tree.render(host, "tasks");
+  assert.match(host.find("mta-p-branch").textContent, /In this chat/);
+  assert.doesNotMatch(host.find("mta-p-branch").textContent, /direct/);
+});
+
+test("round defaults, manual choices, member reports and accepted history survive updates on one card", t => {
+  const { taskFamily } = require("../src/agents/activity.cjs");
+  const row = (nodeId, runId, member, status, title, text, depth = 0) =>
+    ({ key: nodeId, nodeId, runId, member, depth, status, title, text });
+  const rows = [
+    row("1", "a", "rtl", "completed", "Layout", "First layout"),
+    row("2", "b", "rtl", "completed", "Layout", "Next layout"),
+    row("3", "b", "test", "completed", "Regression", "Passed", 1),
+    row("4", "d", "rtl", "running", "Layout", "Newest layout"),
+  ];
+  const activity = { sync() {}, version: 1, read: card =>
+    taskFamily(card, card.runs, rows, null, new Set(), () => false) };
+  const { api, ctx, host, show, messages, panels } = dock(t, activity);
+  const cache = JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]);
+  const at = Date.now();
+  const v1 = { ...first, runId: "a" };
+  const v2 = { ...first, id: "v2", text: "Final report", runId: "c", createdAt: at - 10 };
+  messages.push(v1, v2);
+  const t1 = createPanelModel(api).change(ctx, input, "create", v1);
+  const t2 = createPanelModel(api).change(ctx, t1, "link", v2);
+  const done = createPanelModel(api).change(ctx, t2, "accept");
+  assert.deepEqual(done.runs.map(r => [r.id, r.version]), [["a", 1], ["c", 2]]);
+  const { closedAt, ...task } = done;
+  task.state = "active";
+  task.runs = [{ id: "a", at: 1, version: 1 }, { id: "b", at: 2, version: 2 },
+    { id: "c", at: 3, version: 2 }];
+  api.store(cache, [task]);
+  show("tasks");
+  assert.match(host.textContent, /Replied/);
+  const open = label => host.find(label)["aria-expanded"] === "true";
+  const refresh = () => { activity.version++; panels.observe(ctx); show("tasks"); };
+  assert(!open("mta-p-branch"));
+  host.find("mta-p-branch").click();
+  assert(!open("Round 1") && open("Round 2"));
+  assert(!host.find("mta-p-worker-info"));
+  assert.match(host.textContent, /Round 2.*v2/);
+  assert(host.find("Jump to reply v2"));
+  assert.doesNotMatch(host.textContent, /Main agent delivery/);
+  host.find("Round 2").click();
+  host.find("Round 1").click();
+  rows[2].status = "user_input";
+  refresh();
+  assert(open("Round 1") && !open("Round 2"));
+  assert.match(host.find("mta-p-branch").textContent, /Needs input/);
+  task.runs.push({ id: "d", at: 4 });
+  task.runId = "d";
+  task.updatedAt++;
+  api.store(cache, [task]);
+  refresh();
+  assert(open("Round 1") && !open("Round 2") && !open("Round 3"));
+  host.find("Round 3").click();
+  assert(!open("Round 1") && !open("Round 2") && open("Round 3"));
+  assert(!host.find("mta-p-family-mode"));
+  host.find("Layout · Running").click();
+  assert.match(host.find("mta-p-worker-info").textContent, /Newest layout/);
+  assert.doesNotMatch(host.find("mta-p-worker-info").textContent, /Next layout|First layout|All assignments/);
+  assert(!host.find("View v2"));
+  host.find(input.title).click();
+  assert.match(host.textContent, /Work history.*3 rounds/);
+  assert(!host.find("Show earlier rounds"));
+  assert(open("mta-p-branch") && open("Round 3") && !open("Round 2") && !open("Round 1"));
+  host.find("Round 2").click();
+  assert(!open("Round 3") && open("Round 2"));
+  assert.match(host.find("mta-p-run-label").textContent, /Earlier runs/);
+  host.find("Round 2").click();
+  refresh();
+  assert(!open("Round 2") && !open("Round 3"));
+  host.find("Round 3").click();
+  host.find("Layout · Running").click();
+  host.find("All assignments · 3").click();
+  assert.match(host.find("mta-p-worker-info").textContent, /Newest layout.*Next layout.*First layout/);
+  rows[2].status = "completed";
+  refresh();
+  assert(!host.find("mta-p-family-mode"));
+  assert(open("All assignments · 3") && open("Round 3"));
+  assert.match(host.textContent, /Not delivered/);
+  host.find("All assignments · 3").click();
+  assert.doesNotMatch(host.find("mta-p-worker-info").textContent, /Next layout|First layout/);
+  host.find("mta-p-reply-head").find("View v2").click();
+  assert.match(host.textContent, /v2 · Accepted.*Read-only.*3 assignments.*Final report/);
+  assert.doesNotMatch(host.textContent, /Round 3|Not delivered|Newest layout/);
+  assert(!host.find("Reopen") && !host.find("Accept task…") && !host.find("mta-p-family-mode"));
+  host.find("Layout · Completed").click();
+  host.find("All assignments · 2").click();
+  assert.match(host.find("mta-p-worker-info").textContent, /Next layout.*First layout/);
+  assert.doesNotMatch(host.textContent, /Newest layout/);
+  host.find("Return to current task").click();
+  assert.match(host.textContent, /Not delivered/);
+  assert(!open("All assignments · 3"));
+  host.find("Previous versions").click();
+  host.find("Read reply v1").click();
+  host.find("mta-p-history").find("View v1").click();
+  assert.match(host.textContent, /v1.*Read-only.*First response/);
+  assert.doesNotMatch(host.textContent, /Round 2|Round 3|Final report/);
+  host.find("Back to task").click();
+  assert(open("Previous versions"));
+  host.find("mta-p-branch").click();
+  rows[2].status = "failed";
+  refresh();
+  assert(!open("mta-p-branch"));
+  assert.match(host.find("mta-p-branch").textContent, /Failed/);
+  assert.deepEqual(api.store(cache), [task]);
+});
+
+test("solo history stays visible after delivery, folds older rounds and keeps outstanding work in sight", t => {
+  const { taskFamily } = require("../src/agents/activity.cjs");
+  const rows = [];
+  const projection = { runs: [] };
+  const activity = { sync() {}, version: 1, read: card =>
+    taskFamily(card, card.runs, rows, projection, new Set(), () => false) };
+  const { api, ctx, host, show, messages, panels, model } = dock(t, activity);
+  const cache = JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]);
+  const replies = Array.from({ length: 11 }, (_, i) => ({ ...first, id: "v" + (i + 1),
+    createdAt: first.createdAt + i * 1000, runId: "r" + (i + 1) }));
+  messages.push(...replies);
+  const task = model.change(ctx, input, "create", replies[0]);
+  task.versions = replies.map((reply, i) => ({ ...task.versions[0], id: reply.id, at: reply.createdAt }));
+  task.runs = replies.slice(1).map((reply, i) => ({ id: reply.runId, at: reply.createdAt, version: i + 2 }));
+  task.runs.splice(5, 0, { id: "stopped", at: replies[6].createdAt - 100, version: 7 });
+  task.runId = "r11";
+  task.state = "check";
+  api.store(cache, [task]);
+  const refresh = () => { activity.version++; panels.observe(ctx); show("tasks"); };
+  show("tasks");
+  host.find(input.title).click();
+  assert.match(host.textContent, /Work history.*11 rounds.*Round 11First response.*v11.*Round 10.*v10.*Round 9.*v9/);
+  assert(host.find("Jump to reply v11"));
+  assert(!host.find("Previous versions").find("mta-p-section-count"));
+  assert(host.find("Show earlier rounds").find("mta-p-more"));
+  assert.doesNotMatch(host.textContent, /History unavailable|Main agent delivery|Round 8|Subagents/);
+  host.find("Show earlier rounds").click();
+  assert.match(host.textContent, /Round 8.*v8.*Round 7.*v7.*Round 6.*Round 2.*v2/);
+  assert(host.find("Show fewer rounds").find("mta-p-more"));
+  projection.runs = task.runs.map(run => ({ id: run.id, status: run.id === "stopped" ? "interrupted" : "completed" }));
+  refresh();
+  host.find("Round 7").click();
+  assert.match(host.textContent, /Round 8.*v8.*Round 7.*v7.*Earlier runs.*Interrupted.*Round 6/);
+  host.find("Round 7").click();
+  assert.doesNotMatch(host.find("mta-p-timeline").textContent, /Main agent delivery/);
+  assert.equal(host.find("mta-p-timeline").textContent.match(/v7/g).length, 1);
+  host.find("Show fewer rounds").click();
+  assert.doesNotMatch(host.textContent, /Round 7/);
+  rows.push({ key: "need", nodeId: "need", runId: "r2", title: "Check", depth: 0, status: "approval" });
+  refresh();
+  assert.match(host.textContent, /Round 9.*Round 2.*Needs approval.*Show earlier rounds/);
+  assert.doesNotMatch(host.textContent, /Round 8/);
+  host.find("Jump to reply v2").click();
+  assert.equal(document.activeElement, host.find("Read reply v2"));
+  assert.equal(document.activeElement["aria-expanded"], "true");
+  assert.match(host.find("mta-p-history").find("mta-p-markdown").textContent, /First response/);
+  rows[0].status = "completed";
+  refresh();
+  assert(!host.find("Round 2"));
+  host.find("Show earlier rounds").click();
+  assert(!host.find("Round 1"));
+  assert(host.find("Round 2"));
+  assert.deepEqual(api.store(cache), [task]);
+});
+
+test("section toggles keep notes and older attempts independent without a misleading version count", t => {
+  const { taskFamily } = require("../src/agents/activity.cjs");
+  const runs = ["completed", "failed", "cancelled", "completed"].map((status, i) =>
+    ({ id: "r" + i, status, startedAt: i + 1 }));
+  const activity = { sync() {}, version: 1, read: card =>
+    taskFamily(card, card.runs, [], { runs }, new Set(), () => false) };
+  const { ctx, api, model, host, messages, show } = dock(t, activity);
+  const v1 = { ...first, runId: "r0" }, v2 = { ...second, runId: "r3" };
+  messages.push(v1, v2);
+  const task = model.change(ctx, model.change(ctx, input, "create", v1), "link", v2);
+  task.runs = runs.map(({ id }, i) => ({ id, at: i + 1, version: i ? 2 : 1 }));
+  task.note = "Verify the new layout";
+  api.store(JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]), [task]);
+  show("tasks");
+  host.find(input.title).click();
+  const previous = () => host.find("Previous versions");
+  assert(!previous().find("mta-p-section-count"));
+  assert.equal(previous()["aria-controls"], host.find("mta-p-history").id);
+  previous().click();
+  host.find("Task note").click();
+  assert(!host.find("Show earlier rounds"));
+  host.find("Round 2").click();
+  const timeline = host.find("mta-p-timeline").textContent;
+  assert.match(timeline, /Round 2Second response.*v2.*Earlier runs.*Cancelled.*Failed.*Round 1First response.*v1/);
+  assert.equal(timeline.match(/v2/g).length, 1);
+  assert.equal(previous()["aria-expanded"], "true");
+  host.find("mta-p-assigned").click();
+  assert(!host.find("mta-p-timeline"));
+  assert.match(host.find("mta-p-history").textContent, /First response/);
+  previous().click();
+  host.find("mta-p-assigned").click();
+  assert.equal(previous()["aria-expanded"], "false");
+  assert.equal(host.find("Task note")["aria-expanded"], "true");
+  assert.equal(host.find("Round 2")["aria-expanded"], "true");
+  assert.match(host.find("mta-p-timeline").textContent, /Earlier runs.*Cancelled.*Failed/);
+});
+
+test("a stale chat shell never supplies the main status or takes credit for an assignment", t => {
+  const { taskFamily } = require("../src/agents/activity.cjs");
+  const earlier = { nodeId: "old", depth: 0, title: "Audit", status: "idle", started: 1, updated: 2, shellOnly: true };
+  const projection = { runs: [{ id: "current", startedAt: 100, status: "running" }] };
+  const activity = { sync() {}, version: 1, read: card =>
+    taskFamily(card, card.runs, [earlier], projection, new Set(), () => false) };
+  const { api, ctx, host, show, messages, panels, model } = dock(t, activity);
+  messages.push(first);
+  const task = model.change(ctx, input, "create", first);
+  task.state = "active";
+  task.runId = "current";
+  task.runs = [{ id: "current", at: 100 }];
+  api.store(JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]), [task]);
+  const refresh = () => { activity.version++; panels.observe(ctx); show("tasks"); };
+  show("tasks");
+  host.find("Working").click();
+  assert.match(host.textContent, /Main agent · Running.*No subagents this round/);
+  assert.doesNotMatch(host.textContent, /Idle|unknown|Audit|Earlier assignments/);
+  earlier.started = 0;
+  refresh();
+  assert.doesNotMatch(host.textContent, /No subagents this round|Idle|Earlier in chat/);
+  assert.match(host.textContent, /Other subagents in chat/);
+  earlier.started = 101;
+  earlier.status = "running";
+  refresh();
+  assert.doesNotMatch(host.textContent, /No subagents this round/);
+  assert.match(host.textContent, /In this chatRunning/);
+  earlier.status = "idle";
+  earlier.started = 1;
+  refresh();
+  host.find(input.title).click();
+  assert.match(host.textContent, /Work history.*Main agentRunning.*Earlier in chat/);
+  assert.doesNotMatch(host.textContent, /Idle|Audit/);
+  host.find("Earlier in chat · 1").click();
+  assert.match(host.textContent, /link to this task is unknown.*AuditIdle/);
+});
+
+test("a live main round stays distinct from completed subagents and the previous delivery", t => {
+  const { taskFamily } = require("../src/agents/activity.cjs");
+  const audit = { key: "one", nodeId: "one", runId: "a", member: "one", depth: 0,
+    status: "completed", title: "Audit" };
+  const rows = [audit];
+  const turn = { id: "c", status: "running", startedAt: { epochMilliseconds: Date.now() - 60000 } };
+  const previous = (id, minutes) => ({ id, status: "completed", startedAt: { epochMilliseconds: Date.now() - minutes * 60000 } });
+  const projection = { runs: [previous("a", 4), previous("b", 3), turn] };
+  const activity = { sync() {}, version: 1, read: card =>
+    taskFamily(card, card.runs, rows, projection, new Set(), () => false) };
+  const { api, ctx, host, show, messages, panels, model } = dock(t, activity);
+  const cache = JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]);
+  const v1 = { ...first, runId: "a" };
+  const v2 = { ...first, id: "v2", text: "Second report", runId: "b", createdAt: Date.now() - 120000 };
+  messages.push(v1, v2);
+  const t1 = model.change(ctx, input, "create", v1);
+  const task = model.change(ctx, t1, "link", v2);
+  task.state = "active";
+  task.runId = turn.id;
+  task.runs.push({ id: turn.id, at: turn.startedAt.epochMilliseconds });
+  api.store(cache, [task]);
+  const refresh = () => { activity.version++; panels.observe(ctx); show("tasks"); };
+  show("tasks");
+  host.find("Working").click();
+  assert.match(host.find("mta-p-item").textContent, /Main agent · Running.*No subagents this round.*Last delivery v2/);
+  assert.match(host.find("mta-p-branch").textContent, /Earlier assignments · 1/);
+  assert.doesNotMatch(host.textContent, /Idle|Completed/);
+  audit.status = "running";
+  refresh();
+  assert.match(host.find("mta-p-branch").textContent, /Earlier assignments · 1Running/);
+  assert.match(host.find("mta-p-item")["aria-description"], /Running · No subagents this round · /);
+  audit.status = "completed";
+  rows.push({ ...audit, key: "old", nodeId: "old", member: "old", title: "Previous", status: "idle" });
+  rows.push({ ...audit, key: "now", nodeId: "now", member: "now", runId: turn.id });
+  refresh();
+  assert.match(host.find("mta-p-branch").textContent, /Subagents 3/);
+  assert.equal(host.find("mta-p-worker-status").textContent, "1 Completed");
+  assert.doesNotMatch(host.textContent, /Idle|No subagents this round/);
+  rows.splice(1);
+  refresh();
+  host.find(input.title).click();
+  assert.match(host.find("mta-p-meta").textContent, /Main agent · RunningStarted/);
+  assert.match(host.find("mta-p-main-round").textContent, /Round 3Main agentRunningNot delivered/);
+  assert.match(host.textContent, /Round 2.*v2.*Round 1.*v1/);
+  assert.equal(host.find("Round 1")["aria-expanded"], "false");
+  assert(!host.find("Audit · Completed"));
+  assert(host.find("Jump to reply v2"));
+  assert.doesNotMatch(host.textContent, /v3/);
+  assert.match(host.find("mta-p-reply-head").textContent, /Last delivery.*View v2/);
+  host.find("mta-p-reply-head").find("View v2").click();
+  assert.match(host.textContent, /Read-only.*Second report/);
+  assert.doesNotMatch(host.textContent, /Round 3|Running|Not delivered|Last delivery/);
+  host.find("Return to current task").click();
+  host.find("mta-p-branch").click();
+  turn.status = "waiting";
+  refresh();
+  assert(!host.find("mta-p-main-running"));
+  assert.match(host.find("mta-p-meta").textContent, /Main agent · Waiting/);
+  assert.equal(host.find("mta-p-branch")["aria-expanded"], "false");
+  host.find("mta-p-branch").click();
+  rows.push({ ...audit, key: "two", nodeId: "two", runId: turn.id });
+  refresh();
+  assert.match(host.find("Round 3").textContent, /Waiting/);
+  assert.match(host.find("mta-p-branch").textContent, /All completed/);
+  rows.length = 0;
+  refresh();
+  assert.match(host.find("mta-p-branch").textContent, /Work history.*3 rounds/);
+  assert.match(host.find("mta-p-main-round").textContent, /Round 3Main agentWaitingNot delivered/);
+  turn.status = "completed";
+  refresh();
+  assert(!host.find("mta-p-main-state"));
+  assert.match(host.textContent, /Round 3.*Not delivered/);
+  assert.doesNotMatch(host.textContent, /Running|Waiting/);
+  assert.match(host.find("mta-p-meta").textContent, /Replied/);
+  assert(!host.find("Mark ready for review"));
+  assert.deepEqual(api.store(cache), [task]);
+});
+
+test("task replies render Markdown tables with safe inline text and aligned columns", t => {
+  const { ctx, model, messages, host, show } = dock(t);
+  const message = { ...first, text: [
+    "### 補登交付機制", "| 情境 | 新版行為 |", "|---|:---:|",
+    "| **Agent 正常交付** | 自動建立新版本 |",
+    "| 一般聊天 | \x60a|b\x60 或 A\\|B |", "表格後的說明",
+    "", "Name | Count", "--- | ---:", "<img src=x> | 2",
+  ].join("\r\n") };
+  messages.push(message);
+  const task = model.change(ctx, input, "create", message);
+  show("tasks");
+  host.find(input.title).click();
+  const body = host.find("mta-p-markdown");
+  const [heading, table, paragraph, secondTable] = body.children;
+  assert.equal(heading.textContent, "補登交付機制");
+  assert.deepEqual(table.find("thead").find("tr").children.map(c => [c.scope, c.textContent]),
+    [["col", "情境"], ["col", "新版行為"]]);
+  const [firstRow, lastRow] = table.find("tbody").children;
+  assert.equal(firstRow.find("strong").textContent, "Agent 正常交付");
+  assert.equal(firstRow.children[1].style.textAlign, "center");
+  assert.equal(lastRow.find("code").textContent, "a|b");
+  assert.equal(lastRow.children[1].textContent, "a|b 或 A|B");
+  assert.equal(paragraph.textContent, "表格後的說明");
+  assert.equal(secondTable.find("td").textContent, "<img src=x>");
+  assert.equal(secondTable.find("tbody").find("tr").children[1].style.textAlign, "right");
+  assert(!body.find("img"));
+  assert.equal(model.reply(task).text, message.text);
+});
+
+test("task replies keep pipe text, mismatched delimiters and fenced examples literal", t => {
+  const { ctx, model, messages, host, show } = dock(t);
+  const message = { ...first, text: [
+    "A | B", "---", "one | two", "--- | --- | ---", "A | B", "x | y",
+    "\x60\x60\x60md", "| 情境 | 行為 |", "|---|---|", "| A | B |", "\x60\x60\x60",
+  ].join("\n") };
+  messages.push(message);
+  model.change(ctx, input, "create", message);
+  show("tasks");
+  host.find(input.title).click();
+  const body = host.find("mta-p-markdown");
+  assert(!body.find("table"));
+  assert.equal(body.find("p").textContent, "A | B");
+  assert.equal(body.find("pre").textContent, "| 情境 | 行為 |\n|---|---|\n| A | B |\n");
+});
+
+test("reply previews count wrapped table lines without counting row padding or borders", t => {
+  let measure;
+  globalThis.ResizeObserver = class {
+    constructor(callback) { this.callback = callback; }
+    observe(target) { measure = () => this.callback([{ target }]); }
+    disconnect() {}
+  };
+  globalThis.getComputedStyle = el => el.style;
+  t.after(() => { delete globalThis.ResizeObserver; delete globalThis.getComputedStyle; });
+  const { ctx, model, messages, host, show } = dock(t);
+  const message = { ...first, text: ["A | B", "--- | ---", ...Array(11).fill("x | a longer value")].join("\n") };
+  messages.push(message);
+  model.change(ctx, input, "create", message);
+  show("tasks");
+  host.find(input.title).click();
+  const body = host.find("mta-p-markdown"), table = body.find("table");
+  body.getBoundingClientRect = () => ({ top: 0 });
+  body.find("mta-p-table").firstElementChild = table;
+  table.rows = table.children.flatMap(section => section.children);
+  let extra = 0;
+  table.rows.forEach((row, i) => {
+    row.cells = row.children;
+    const cell = row.cells[0];
+    Object.assign(cell.style, { lineHeight: "20px", paddingTop: "6px", paddingBottom: "6px", borderTopWidth: i ? "1px" : "0px" });
+    cell.getBoundingClientRect = () => ({ top: i ? i * 33 : 1, height: i ? 33 + (i === 11 ? extra : 0) : 32 });
+  });
+  measure();
+  assert(host.find("mta-p-toggle-reply").hidden);
+  extra = 20;
+  measure();
+  assert(!host.find("mta-p-toggle-reply").hidden);
+  assert.equal(host.find("mta-p-reply-clip").style["--reply-end"], "390px");
+});
+
+test("only overflowing replies fold, with independent state per message across resize and task updates", t => {
+  const observed = new Set();
+  let resize;
+  globalThis.ResizeObserver = class {
+    constructor(callback) { resize = callback; }
+    observe(body) { observed.add(body); }
+    disconnect() { observed.clear(); }
+  };
+  globalThis.getComputedStyle = () => ({ lineHeight: "22px", paddingTop: "0px", paddingBottom: "0px" });
+  t.after(() => { delete globalThis.ResizeObserver; delete globalThis.getComputedStyle; });
+  const { api, ctx, host, show, model, messages, panels } = dock(t);
+  const long = { ...second, text: "A paragraph. ".repeat(60) };
+  messages.push(first, long);
+  const old = model.change(ctx, input, "create", first);
+  const task = model.change(ctx, old, "link", long);
+  const key = JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]);
+  const update = fields => {
+    Object.assign(task, fields);
+    task.updatedAt++;
+    api.store(key, [task]);
+    show("tasks");
+  };
+  update({ note: "Keep the question in full." });
+  host.find(input.title).click();
+  const measure = (parent, lines) => {
+    const target = parent.find("mta-p-markdown");
+    assert(observed.has(target));
+    target.getBoundingClientRect = () => ({ top: 10 });
+    target.children[0].getBoundingClientRect = () => ({ top: 10, height: lines * 22 });
+    resize([{ target }]);
+    return parent.find("mta-p-toggle-reply");
+  };
+  assert(!host.find("mta-p-task-note").find("mta-p-reply-preview"));
+  assert(measure(host, 12).hidden);
+  const more = measure(host, 13);
+  const clip = host.find("mta-p-reply-clip");
+  assert.equal(clip.style["--reply-end"], "264px");
+  assert.equal(clip.style.maxHeight, "286px");
+  assert.equal(more.textContent, "Show more");
+  assert(more.find("mta-p-more"));
+  assert(host.find("Collapse reply").hidden);
+  assert(!more.hidden && more["aria-expanded"] === "false");
+  // Re-render while reading the end of the preview. The replacement button
+  // has no layout box until the observer measures the new Markdown.
+  const content = host.find("mta-p-content");
+  content.scrollTop = more.getBoundingClientRect().top;
+  const position = content.scrollTop;
+  update({ note: "A new result arrived" });
+  const replacement = host.find("mta-p-toggle-reply");
+  assert(replacement.hidden);
+  assert.equal(content.scrollTop, position);
+  replacement.getBoundingClientRect = () => ({ top: position + 22 - content.scrollTop });
+  measure(host, 13);
+  assert.equal(content.scrollTop, position + 22);
+  assert.equal(replacement.getBoundingClientRect().top, 0);
+  replacement.click();
+  assert.equal(replacement["aria-expanded"], "true");
+  assert.equal(host.find("mta-p-reply-clip").style.maxHeight, "");
+  assert(!host.find("Collapse reply").hidden);
+  assert.equal(host.find("mta-p-markdown").textContent, long.text);
+  update({ note: "Another progress update" });
+  const previous = host.find("Previous versions");
+  assert(previous.find("mta-p-section") && host.find("Task note").find("mta-p-section"));
+  assert(!previous.find("mta-p-link"));
+  assert(!previous.find("mta-p-section-count"));
+  assert.equal(previous["aria-expanded"], "false");
+  previous.click();
+  assert.equal(host.find("Previous versions")["aria-expanded"], "true");
+  assert.equal(observed.size, 1);
+  host.find("Read reply v1").click();
+  assert.equal(observed.size, 2);
+  assert(measure(host, 12).hidden);
+  assert.equal(measure(host, 17).textContent, "Show less");
+  assert(measure(host.find("mta-p-history"), 4).hidden);
+  const earlier = measure(host.find("mta-p-history"), 18);
+  assert.equal(earlier["aria-expanded"], "false");
+  earlier.click();
+  const current = host.find("mta-p-task-reply");
+  current.find("Collapse reply").click();
+  assert.equal(current.find("Show more")["aria-expanded"], "false");
+  assert.deepEqual(current.find("mta-p-reply-preview").scrolled, { block: "nearest" });
+  assert(host.find("mta-p-history").find("Show less"));
+  assert.deepEqual(api.store(key), [task]);
+  update({ state: "ask", note: long.text });
+  assert(!host.find("mta-p-task-reply") && host.find("mta-p-markdown").textContent === long.text);
+  assert.equal(observed.size, 1);
+  panels.suspend();
+  assert.equal(observed.size, 0);
+});
 
 test("source and whole-tab reads can be undone without reverting later edits, reads or other accounts", () => {
   const { api, ctx, model, storage } = fixture();
