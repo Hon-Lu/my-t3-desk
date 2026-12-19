@@ -181,6 +181,7 @@ function createData(native, getUI, changed, toast, readMemories) {
           composer?.prompt?.trim().split("\n")[0].slice(0, 70) ||
           (native.translate?.("New chat") ?? "New chat"),
         time: row?.updatedAt || draft?.createdAt,
+        latestRun: row?.latestRun,
         running: row?.latestRun?.status === "running",
         canArchive: !!row && canOperate && native.canArchive(row.runtime),
         canDelete: draft
@@ -221,14 +222,30 @@ function createData(native, getUI, changed, toast, readMemories) {
     if (!chat) throw new Error("This chat isn't available. Open it in T3 or start a new chat.");
     return chat.draftId || ref(id);
   }
-  async function openThread(id, replace = false) {
+  // Use T3's native assistant citation route only for a verified local reply.
+  // A short, literal fragment keeps Markdown punctuation out of the selection.
+  function citationHash(ref, message) {
+    if (!message?.id || message.role !== "assistant" || message.streaming || message.textOmitted ||
+        (message.threadId && message.threadId !== ref.threadId)) return;
+    const match = message.text?.slice(0, 240).match(/[\p{L}\p{N}][\p{L}\p{N} ,，。！？、-]{1,23}/u);
+    if (!match) return;
+    const text = match[0].trimEnd();
+    const path = [ref.environmentId, ref.threadId, message.id].map(encodeURIComponent).join("/");
+    const query = new URLSearchParams({ text, start: match.index, end: match.index + text.length, prefix: "", suffix: "" });
+    const hash = btoa("t3-citation://v1/" + path + "?" + query)
+      .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+    return "assistant-citation=" + hash;
+  }
+  async function openThread(id, replace = false, message) {
     const destination = target(id),
       ui = getUI();
-    if (activeId() !== id) {
+    const hash = typeof destination !== "string" && citationHash(destination, message);
+    if (activeId() !== id || hash) {
       await ui.router.navigate(
         typeof destination === "string"
           ? { to: "/draft/$draftId", params: { draftId: destination }, replace }
-          : { to: "/$environmentId/$threadId", params: destination, replace }
+          : { to: "/$environmentId/$threadId", params: destination, replace,
+              ...(hash && { hash, resetScroll: false, state: { assistantCitationActivation: crypto.randomUUID() } }) }
       );
     }
     ui.mobile(false);

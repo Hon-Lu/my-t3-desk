@@ -56,12 +56,12 @@ function createSurfaceState(api, native, panels) {
       next = {
         key, agent: ctx.agent.id,
         kind: reader === key ? "instructions" : choices.get(key) || "tasks",
-        locale: api.locale(), count: panels.count(), unread,
+        locale: api.locale(), count: panels.count(), unread, taskUnread: panels.taskUnread?.(),
       };
     }
     if (snapshot?.key !== next?.key || snapshot?.agent !== next?.agent ||
         snapshot?.kind !== next?.kind || snapshot?.locale !== next?.locale ||
-        snapshot?.count !== next?.count || snapshot?.unread !== next?.unread) {
+        snapshot?.count !== next?.count || snapshot?.unread !== next?.unread || snapshot?.taskUnread !== next?.taskUnread) {
       snapshot = next;
       for (const notify of listeners) notify();
     }
@@ -146,9 +146,11 @@ function createSurfaces(api, native, panels, glyphs) {
     if (!page) return null;
     const item = (kind, label, path) => {
       const selected = active === kind, count = kind === "tasks" && page.count;
-      const memory = kind === "memory", unread = memory && page.unread;
+      const memory = kind === "memory";
+      const unread = memory ? page.unread : !count && (!selected || props.open === false) && page.taskUnread;
+      const notice = memory ? " · 有未读记忆" : " · 有任务更新";
       const title = count ? label + " (" + count + ")" :
-        unread ? label + (page.locale === "zh" ? " · 有未读记忆" : " · Unread") : label;
+        unread ? label + (page.locale === "zh" ? notice : " · Unread") : label;
       const menu = (event) => {
         if (state.get()?.key === page.key) panels.memoryMenu(event, event.currentTarget);
       };

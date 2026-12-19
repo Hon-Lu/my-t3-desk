@@ -343,6 +343,29 @@ async function chatPair(t, send = true) {
   return { ...f, ...api.current(), row, promote };
 }
 
+test("original reply navigation reactivates a native citation and leaves foreign or missing text unquoted", async t => {
+  const { api, ui } = await chatPair(t);
+  const routes = [];
+  ui.router.navigate = async route => routes.push(route);
+  const message = { id: "m/3", threadId: "t2", role: "assistant", text: "**已完成測試**\nKeep this out of the link" };
+  await api.openThread("t2", false, message);
+  await api.openThread("t2", false, message);
+  await api.openThread("t2", false, { ...message, threadId: "t1" });
+  await api.openThread("t2", false, { ...message, textOmitted: true });
+  await api.openThread("t2");
+  assert.equal(routes.length, 2);
+  assert.notEqual(routes[0].state.assistantCitationActivation, routes[1].state.assistantCitationActivation);
+  assert.equal(routes[0].resetScroll, false);
+  assert.match(routes[0].hash, /^assistant-citation=/);
+  const link = new URL(Buffer.from(routes[0].hash.split("=")[1], "base64url").toString());
+  assert.equal(link.protocol, "t3-citation:");
+  assert.equal(link.host, "v1");
+  assert.equal(link.pathname, "/local/t2/m%2F3");
+  assert.equal(link.searchParams.get("text"), "已完成測試");
+  assert.equal(link.searchParams.get("start"), "2");
+  assert.equal(link.searchParams.get("end"), "7");
+});
+
 test("chat menus match T3 actions, language and the delete confirmation setting", () => {
   const draft = chatMenuItems({ draftId: "d1", canDelete: true }, true);
   const saved = chatMenuItems({ canDelete: true, canArchive: true }, true);

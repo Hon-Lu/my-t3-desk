@@ -131,8 +131,10 @@ function taskEvent(token, previous, next, by = "user") {
 
 function replayTasks(events, base = []) {
   const items = new Map(base.map(t => [t.id, t])), seen = new Set(), removed = new Set(), conflicts = [];
+  const closed = new Set(base.filter(task => task.state === "done").map(task => task.id));
   // An explicit user action wins over an agent update from the same revision.
-  const userFirst = new Set(events.filter(e => e?.by === "user" && e.before != null && e.task?.state !== "done")
+  const userFirst = new Set(events.filter(e => e?.by === "user" && e.before != null &&
+      (e.task?.state !== "done" || (e.task.closedAt != null && validTask(e.task))))
     .map(e => JSON.stringify([e.id, e.before])));
   for (const entry of [...events].filter(Boolean).sort((a, b) =>
     a.at - b.at || String(a.token).localeCompare(String(b.token)))) {
@@ -140,7 +142,8 @@ function replayTasks(events, base = []) {
     if (seen.has(token)) continue;
     seen.add(token);
     const current = items.get(id);
-    if (!["agent", "user", "import"].includes(by) || typeof token !== "string" ||
+    // Legacy acceptance could be undone. Preserve that history while sealing new closures.
+    if (closed.has(id) || current?.closedAt != null || !["agent", "user", "import"].includes(by) || typeof token !== "string" ||
         !Number.isSafeInteger(at) || removed.has(id) || (current?.updatedAt ?? null) !== before ||
         (current && (at <= before || current.threadId !== threadId)) ||
         (task !== null && (!validTask(task) || task.id !== id || task.updatedAt !== at || task.threadId !== threadId)) ||
