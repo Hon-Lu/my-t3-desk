@@ -4,7 +4,7 @@ const { createSession, SERVER, reject } = require("./session.cjs");
 const { taskService } = require("./tasks.cjs");
 const { lookup } = require("./lookup.cjs");
 
-const instructions = "Work in chat. Track requested follow-ups, work to resume, decisions and promised reviews with task_update. Resume via task_list. Only users accept. Don't schedule unless asked. For prior decisions or memory requests use memory_lookup. Keep preferences with this agent and facts with their project. Use native memory only, verify changes, report pending or unavailable.";
+const instructions = "Work in chat. Use task_update for follow-ups, decisions and deliverables worth revisiting. Resume via task_list. Only users accept. Don't schedule unless asked. For prior decisions or memory requests use memory_lookup. Keep preferences with this agent and facts with their project. Use native memory only, verify changes, report pending or unavailable.";
 
 const short = maxLength => ({ type: "string", minLength: 1, maxLength });
 const schema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
@@ -19,9 +19,9 @@ const tools = [
   },
   {
     name: "task_update",
-    description: "Track a follow-up or promised delivery. Skip routine chat and subtasks. Create with title. Continue with id + revision from task_list. Use active for work to resume or waiting for a test, person or environment. Use decision ONLY for a choice to make now, with question. Use review just before the final delivery for human review. No secrets.",
+    description: "Skip routine chat, progress and subtasks. Create with title. Continue with id + revision from task_list. Use active for work to resume or waiting on a test, person or environment. Use decision with question for a choice needed now. Use deliver just before sharing a result worth revisiting. No secrets.",
     inputSchema: schema({ title: short(100), id: short(120), revision: { type: "integer", minimum: 1 },
-      state: { type: "string", enum: ["active", "decision", "review"] }, note: short(360), question: short(360) }, ["state"]),
+      state: { type: "string", enum: ["active", "decision", "deliver"] }, note: short(360), question: short(360) }, ["state"]),
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
   {
@@ -95,11 +95,14 @@ function serve(options, input = process.stdin, output = process.stdout) {
       if (method !== "tools/call") return respond(id, { error: { code: -32601, message: "Unknown method" } });
       if (!session) reject("No verified Agent chat.");
       const { name, arguments: args = {} } = params;
-      validate(name, args);
+      // Validate old cached calls as deliveries, but authorize the exact
+      // arguments T3 recorded on the root tool call.
+      const update = name === "task_update" && args?.state === "review" ? { ...args, state: "deliver" } : args;
+      validate(name, update);
       const ctx = await session.authorize(name, args);
       if (name === "memory_lookup" && account !== ctx.grant.account) reject("The memory account changed. Reconnect this chat.");
       if (client !== (ctx.grant.provider === "codex" ? "codex-mcp-client" : "claude-code")) reject("Provider changed.");
-      const value = name === "task_list" ? tasks.list(args) : name === "task_update" ? tasks.update(args, ctx) : await lookup(session, ctx, args);
+      const value = name === "task_list" ? tasks.list(args) : name === "task_update" ? tasks.update(update, ctx) : await lookup(session, ctx, args);
       respond(id, { result: content(value) });
       if (name === "task_update") {
         clearTimeout(timer);

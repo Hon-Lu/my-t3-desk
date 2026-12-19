@@ -56,6 +56,16 @@ function createSession({ home, environment, agent, project, thread = process.env
   function runById(id) {
     return row("SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id=? AND run_id=?", thread, id);
   }
+  function historyRuns(ids) {
+    if (!ids.length) return [];
+    try {
+      return db.prepare("SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id=? AND run_id IN (SELECT value FROM json_each(?))")
+        .all(thread, JSON.stringify(ids)).map(row => JSON.parse(row.payload_json));
+    } catch {
+      // Optional display information must never hold up a verified delivery.
+      return [];
+    }
+  }
   function current() {
     const ctx = context();
     const live = db.prepare("SELECT run_id,provider_instance_id,provider FROM orchestration_v2_projection_runs WHERE thread_id=? AND status IN ('running','waiting') LIMIT 2").all(thread);
@@ -97,7 +107,41 @@ function createSession({ home, environment, agent, project, thread = process.env
     reject("Only a verified call in this Agent's main turn can use this tool.");
   }
 
-  function verify({ runId, receipt, review }) {
+  // A later assignment can reuse the same child thread. Snapshot the node
+  // identities while we still have the verified parent run, even with no UI.
+  function assignments(runIds, deadline) {
+    const groups = new Map();
+    if (!runIds.length) return groups;
+    // For nested T3 tasks the parent is the exact delegated task of the
+    // child's run, or the node it forked from for its first assignment.
+    const records = db.prepare(`
+      WITH RECURSIVE work(run_id, subagent_id, parent_node_id, child_thread_id, status, started_at, reported_at) AS (
+        SELECT run_id, subagent_id, parent_node_id, child_thread_id, status, started_at, coalesce(completed_at, updated_at)
+        FROM orchestration_v2_projection_subagents
+        WHERE thread_id=? AND run_id IN (SELECT value FROM json_each(?))
+        UNION
+        SELECT w.run_id, a.subagent_id, coalesce(p.subagent_id, w.subagent_id),
+               a.child_thread_id, a.status, a.started_at, coalesce(a.completed_at, a.updated_at)
+        FROM work w
+        JOIN orchestration_v2_projection_threads t ON t.thread_id=w.child_thread_id AND t.deleted_at IS NULL
+        JOIN orchestration_v2_projection_subagents a ON a.thread_id=t.thread_id
+        JOIN orchestration_v2_projection_runs r ON r.thread_id=a.thread_id AND r.run_id=a.run_id
+        LEFT JOIN orchestration_v2_projection_subagents p ON p.thread_id=a.thread_id AND p.subagent_id=a.parent_node_id
+        WHERE r.status<>'rolled_back' AND coalesce(json_extract(r.payload_json,'$.delegatedTaskId'),
+          json_extract(t.payload_json,'$.forkedFrom.nodeId'))=w.subagent_id
+      ) SELECT * FROM work ORDER BY started_at, subagent_id
+    `).all(thread, JSON.stringify(runIds));
+    for (const row of records) {
+      if (deadline && Date.parse(row.started_at) > deadline) continue;
+      const nodes = groups.get(row.run_id) || [];
+      nodes.push({ id: row.subagent_id, parent: row.parent_node_id, child: row.child_thread_id,
+        status: deadline && Date.parse(row.reported_at) > deadline ? "unknown" : row.status });
+      groups.set(row.run_id, nodes);
+    }
+    return groups;
+  }
+
+  function verify({ runId, receipt, state, review }) {
     const run = runById(runId);
     if (!run || ["cancelled","failed","rolled_back","interrupted"].includes(run.status)) return { discard: true };
     const waiting = run.status !== "completed";
@@ -113,14 +157,15 @@ function createSession({ home, environment, agent, project, thread = process.env
       catch { return false; }
     }));
     if (!call) return waiting ? null : { discard: true };
-    if (!review) return {};
+    // Pending receipts can outlive the provider and the previous tool schema.
+    if (state !== "deliver" && !review) return {};
     if (waiting) return null;
     // A tool call occurs before the final answer. Never attach a progress
     // message, an async child result or a later turn to that delivery.
-    const deliveries = calls.filter(c => c.input?.state === "review" && c.output?.some?.(part => {
+    const deliveries = calls.filter(c => ["deliver", "review"].includes(c.input?.state) && c.output?.some?.(part => {
       try { return !!JSON.parse(part.text).receipt; } catch { return false; }
     }));
-    if (deliveries.length !== 1) return { manual: true };
+    if (deliveries.length !== 1 || deliveries[0] !== call) return { manual: true };
     const replies = db.prepare(
       "SELECT t.payload_json FROM orchestration_v2_projection_turn_items t JOIN orchestration_v2_projection_nodes n ON n.node_id=t.node_id AND n.thread_id=t.thread_id AND n.run_id=t.run_id " +
       "WHERE t.thread_id=? AND t.run_id=? AND t.provider_thread_id=? AND n.parent_node_id=? AND t.ordinal>? AND t.parent_item_id IS NULL AND t.status='completed' AND t.type='assistant_message' ORDER BY t.ordinal"
@@ -129,11 +174,11 @@ function createSession({ home, environment, agent, project, thread = process.env
         (m.phase === "final_answer" || (!m.phase && run.modelSelection?.instanceId === run.providerInstanceId)));
     if (replies.length !== 1) return { manual: true };
     const msg = row("SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id=? AND run_id=? AND message_id=? AND role='assistant' AND streaming=0", thread, runId, replies[0].messageId);
-    if (!msg?.text?.trim() || msg.workflowScript || msg.notification || msg.idleCompaction ||
+    if (!msg?.text?.trim() || msg.workflowScript || msg.notification || msg.idleCompaction || msg.delegatedCompletion ||
         msg.nodeId !== replies[0].nodeId || !Number.isFinite(Date.parse(msg.createdAt))) return { manual: true };
     return { reply: { id: msg.id, rev: revision(msg.text), at: Date.parse(msg.createdAt), acceptedAt: null } };
   }
-  return { root, data, thread, context, current, authorize, verify, close: () => db.close() };
+  return { root, data, thread, context, current, authorize, verify, assignments, historyRuns, close: () => db.close() };
 }
 
 module.exports = { SERVER, createSession, safeId, reject, key };

@@ -45,7 +45,7 @@ function demo(t, provider = "codex") {
     "projects(project_id, workspace_root, tracked_folders_json, archived_at, deleted_at)",
     "threads(thread_id, project_id, payload_json, archived_at, deleted_at)",
     "runs(run_id PRIMARY KEY, thread_id, provider_instance_id, provider, status, payload_json)",
-    "subagents(thread_id, run_id, child_thread_id, completed_at)",
+    "subagents(thread_id, run_id, child_thread_id, completed_at, subagent_id, parent_node_id, status, started_at, updated_at)",
     "nodes(thread_id, run_id, node_id, parent_node_id)",
     "turn_items(thread_id, run_id, node_id PRIMARY KEY, provider_thread_id, parent_item_id, ordinal, status, type, payload_json)",
     "messages(thread_id, run_id, message_id, role, streaming, payload_json)",
@@ -98,9 +98,9 @@ function demo(t, provider = "codex") {
 }
 
 for (const provider of ["codex", "claude"]) {
-  test(provider + " publishes only a confirmed final delivery, resumes the same card and keeps v1 acceptance", async t => {
+  test(provider + " publishes only a verified delivery and discards a late revision after task closure", async t => {
     const d = demo(t, provider);
-    const args = { title: "Preview", state: "review" };
+    const args = { title: "Preview", state: "deliver" };
     const out = d.update(args);
     assert.equal(d.update(args).id, out.id);
     assert.deepEqual(d.service.list({}).tasks, []);
@@ -114,10 +114,12 @@ for (const provider of ["codex", "claude"]) {
     assert.equal(taskService(reopened).reconcile(), false);
     reopened.close();
     const [first] = d.cards();
-    assert.equal(first.state, "check");
+    assert.equal(first.state, "active");
+    assert.equal(d.service.list({}).tasks[0].state, "replied");
+    assert.equal(first.runId, "one");
     assert.equal(first.versions[0].rev, revision("first"));
     d.turn("two");
-    const edit = { id: out.id, state: "review", revision: first.updatedAt };
+    const edit = { id: out.id, state: "deliver", revision: first.updatedAt };
     const second = d.update(edit);
     d.call(second, edit);
     const done = structuredClone(first);
@@ -131,11 +133,9 @@ for (const provider of ["codex", "claude"]) {
     assert.equal(d.service.reconcile(), false);
     const [current] = d.cards();
     assert.equal(current.id, out.id);
-    assert.equal(current.state, "check");
-    assert.deepEqual(current.versions.map(v => v.acceptedAt), [done.versions[0].acceptedAt, null]);
-    assert.deepEqual(current.versions.map(v => v.rev), [revision("first"), revision("second")]);
+    assert.deepEqual(current, done);
     d.turn("three");
-    assert.throws(() => d.update(edit), /revision/);
+    assert.throws(() => d.update(edit), /closed/);
     assert.equal(d.cards().length, 1);
   });
 
@@ -156,7 +156,7 @@ test("wrong owner, revoked registration, archive, native child and delegated thr
   assert.throws(() => d.session.current(), /enrolled/);
   d.db.exec("UPDATE " + d.prefix + "threads SET archived_at=NULL");
   assert.equal(d.session.current().folders.length, 1);
-  d.db.exec("INSERT INTO " + d.prefix + "subagents VALUES ('t','one',NULL,NULL)");
+  d.db.exec("INSERT INTO " + d.prefix + "subagents(thread_id, run_id, child_thread_id, completed_at) VALUES ('t','one',NULL,NULL)");
   assert.throws(() => d.session.current(), /subagent/);
   d.db.exec("UPDATE " + d.prefix + "subagents SET completed_at=1");
   put(d.registration, { ...d.grant, instance: "unrelated" });
@@ -171,9 +171,9 @@ test("wrong owner, revoked registration, archive, native child and delegated thr
 });
 
 for (const status of ["cancelled", "failed", "interrupted", "rolled_back", "child", "no receipt"]) {
-  test(status + " cannot publish a review", t => {
+  test(status + " cannot publish a delivery", t => {
     const d = demo(t);
-    const args = { title: "Broken", state: "review" };
+    const args = { title: "Broken", state: "deliver" };
     const out = d.update(args);
     if (status !== "no receipt") d.call(out, args, 1, status === "child" ? "nested" : "root");
     d.answer("Not a delivery");
@@ -183,23 +183,153 @@ for (const status of ["cancelled", "failed", "interrupted", "rolled_back", "chil
   });
 }
 
+test("a pre-upgrade pending receipt can finish once without restoring a review state", t => {
+  const d = demo(t);
+  const args = { title: "Upgrade", state: "deliver" };
+  const out = d.update(args);
+  const file = path.join(d.root, "pending", "t", out.receipt + ".json");
+  const pending = JSON.parse(fs.readFileSync(file, "utf8"));
+  put(file, { ...pending, state: "review", review: true });
+  d.call(out, { ...args, state: "review" });
+  d.answer("Existing work");
+  d.turn("one", "completed");
+  for (let i = 0; i < 2; i++) {
+    const [task] = taskService(d.session).list({}).tasks;
+    assert.equal(task.state, "replied");
+    assert.equal(task.versions, 1);
+  }
+  assert.equal(d.cards()[0].versions[0].rev, revision("Existing work"));
+});
+
+for (const state of ["review", "deliver"]) {
+  test("stdio verifies the original " + state + " call and links its reply once", async t => {
+    const d = demo(t);
+    const input = new PassThrough(), output = new PassThrough();
+    serve(d.options, input, output);
+    const request = (method, params) => new Promise(resolve => {
+      output.once("data", chunk => resolve(JSON.parse(chunk).result));
+      input.write(JSON.stringify({ id: method, method, params }) + "\n");
+    });
+    await request("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "codex-mcp-client" } });
+    const args = { title: "Report", state };
+    d.call(null, args);
+    const result = await request("tools/call", { name: "task_update", arguments: args });
+    assert(!result.isError);
+    const receipt = JSON.parse(result.content[0].text);
+    assert(receipt.pending && receipt.receipt);
+    d.call(receipt, args, 2);
+    d.answer("Report", 3);
+    d.turn("one", "completed");
+    input.end();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(d.cards()[0].versions[0].rev, revision("Report"));
+    assert.equal(d.service.list({}).tasks[0].state, "replied");
+  });
+}
+
 test("multiple deliveries, missing answers and async replies stay unlinked", t => {
   const d = demo(t);
   for (const [index, title] of ["one", "two"].entries()) {
-    const args = { title, state: "review" };
+    const args = { title, state: "deliver" };
     d.call(d.update(args), args, index + 1);
   }
   d.answer("combined", 3);
   d.turn("one", "completed");
   d.service.reconcile();
   d.turn("two");
-  const args = { title: "three", state: "review" };
+  const args = { title: "three", state: "deliver" };
   d.call(d.update(args), args);
   d.answer("notification", 2, { delivery: "async" });
   d.turn("two", "completed");
   d.service.reconcile();
   assert.equal(d.cards().length, 3);
   assert(d.cards().every(t => t.manualLink && !t.versions.length && t.state === "active"));
+});
+
+test("a verified delivery backfills only recent, same-chat execution facts without saving prompts", t => {
+  const d = demo(t);
+  const updateRun = d.db.prepare("UPDATE " + d.prefix + "runs SET payload_json=json_patch(payload_json,?) WHERE run_id=?");
+  d.turn("one", "completed");
+  let prior;
+  for (let i = 1; i <= 11; i++) {
+    const id = "turn" + i;
+    d.turn(id);
+    const input = { state: "deliver", ...(prior ? { id: prior.id, revision: prior.updatedAt } : { title: "Bounded" }) };
+    const receipt = d.update(input);
+    d.call(receipt, input);
+    d.answer("Answer " + i);
+    d.turn(id, "completed");
+    if (i === 11) {
+      for (let n = 1; n <= 11; n++) updateRun.run(JSON.stringify({
+        threadId: n === 3 ? "other" : "t", userMessageId: "u" + n, title: "Private prompt",
+        startedAt: "2026-12-01T05:00:00Z", completedAt: "2026-12-01T05:10:00Z",
+        ...(n === 4 ? { delegatedTaskId: "child" } : n === 5 ? { status: "rolled_back" } : {}),
+      }), "turn" + n);
+    }
+    d.service.reconcile();
+    prior = d.cards()[0];
+  }
+  const expected = id => ({ start: Date.parse("2026-12-01T05:00:00Z"), end: Date.parse("2026-12-01T05:10:00Z"),
+    status: "completed", userMessageId: "u" + id });
+  for (const i of [1, 3, 4, 5]) assert.equal(prior.runs[i - 1].history, undefined);
+  assert.deepEqual(prior.runs[1].history, expected(2));
+  assert.deepEqual(prior.runs[10].history, expected(11));
+  assert.equal(prior.versions.length, 11);
+  assert.doesNotMatch(JSON.stringify(prior), /Private prompt|Answer /);
+});
+
+test("verified repeat assignments, main-only delivery and continued work stay on one open card", t => {
+  const d = demo(t);
+  const add = d.db.prepare("INSERT INTO " + d.prefix + "subagents VALUES ('t',?,?,1,?,?,'completed',?,?)");
+  const at = new Date(Date.now() - 1000).toISOString();
+  function publish(args, ordinal = 1, finalRun) {
+    const out = d.update(args);
+    d.call(out, args, ordinal);
+    if (args.state === "deliver") {
+      d.answer("delivery", ordinal + 1);
+      d.turn(finalRun, "completed");
+    }
+    d.service.reconcile();
+    const [card] = d.cards();
+    assert.equal(d.cards().length, 1);
+    return card;
+  }
+  add.run("one", "rtl", "rtl-1", "main", at, at);
+  add.run("one", "ocr", "ocr-1", "main", at, at);
+  const start = publish({ title: "Regression", state: "active" });
+  const id = start.id;
+  const first = publish({ id, revision: start.updatedAt, state: "deliver" }, 2, "one");
+  assert.deepEqual(first.runs.map(r => [r.id, r.version]), [["one", 1]]);
+  d.turn("two");
+  const second = publish({ id, revision: first.updatedAt, state: "active" });
+  add.run("two", "rtl", "rtl-2", "main", at, at);
+  // The reused child still names its first launcher in its thread. Only
+  // its follow-up run establishes which assignment owns this grandchild.
+  d.db.prepare("INSERT INTO " + d.prefix + "threads VALUES ('rtl','p',?,NULL,NULL)")
+    .run(JSON.stringify({ forkedFrom: { type: "node", nodeId: "rtl-1" } }));
+  d.db.prepare("INSERT INTO " + d.prefix + "runs VALUES ('nested','rtl','codex-profile','codex','completed',?)")
+    .run(JSON.stringify({ delegatedTaskId: "rtl-2" }));
+  d.db.prepare("INSERT INTO " + d.prefix + "subagents VALUES ('rtl','nested','mix',1,'mix-2','root','completed',?,?)")
+    .run(at, at);
+  d.turn("two", "completed");
+  d.turn("three");
+  const delivery = publish({ id, revision: second.updatedAt, state: "deliver" }, 1, "three");
+  assert.deepEqual(delivery.runs.map(r => [r.id, r.version, r.nodes?.length]), [
+    ["one", 1, 2], ["two", 2, 2], ["three", 2, undefined],
+  ]);
+  assert.equal(delivery.runs[1].nodes.find(n => n.child === "mix").parent, "rtl-2");
+  assert.deepEqual(delivery.runs[0], first.runs[0]);
+  d.turn("four");
+  const continued = publish({ id, revision: delivery.updatedAt, state: "active" });
+  d.turn("four", "completed");
+  d.turn("five");
+  const next = publish({ id, revision: continued.updatedAt, state: "active" });
+  assert.deepEqual(next.runs.map(r => r.version), [1, 2, 2, undefined, undefined]);
+  assert.deepEqual(next.runs.slice(0, 3), delivery.runs);
+  assert.deepEqual(next.versions, delivery.versions);
+  assert.deepEqual(d.service.list({ id }).tasks, [
+    { id, title: "Regression", versions: 2, state: "active", revision: next.updatedAt },
+  ]);
 });
 
 test("retries do not duplicate decisions, agent scope lists other chats read-only", t => {
@@ -225,8 +355,14 @@ test("retries do not duplicate decisions, agent scope lists other chats read-onl
 test("the protocol exposes exactly three tools, cannot accept, schedule, pass paths or select an account", () => {
   assert.deepEqual(tools.map(t => t.name), ["task_list","task_update","memory_lookup"]);
   assert(instructions.length <= 400);
+  const update = tools.find(tool => tool.name === "task_update");
+  assert.deepEqual(update.inputSchema.properties.state.enum, ["active", "decision", "deliver"]);
+  assert.doesNotMatch(instructions + update.description, /\breview\b/);
+  assert.match(instructions, /task_update.*deliver/);
+  assert.match(update.description, /Skip routine chat/);
+  validate("task_update", { state: "deliver", title: "Report" });
   for (const args of [{ state: "done" }, { state: "delete" }, { state: "active", title: "x".repeat(101) },
-      { state: "review", accepted: true }, { state: "review", revision: -1 }])
+      { state: "deliver", accepted: true }, { state: "deliver", revision: -1 }])
     assert.throws(() => validate("task_update", args));
   assert.throws(() => validate("memory_lookup", { source: "agent", path: "/private" }));
   assert.throws(() => validate("memory_lookup", { source: "Peer", account: "work" }));
@@ -383,7 +519,7 @@ test("memory details require the same live scope even when a lookup overlaps a l
 
 test("a fresh provider context can resume a card without attaching compaction text or another provider's call", t => {
   const d = demo(t);
-  const args = { title: "Review", state: "review" };
+  const args = { title: "Review", state: "deliver" };
   d.call(d.update(args), args);
   d.answer("Context summary");
   const table = d.prefix + "messages";
@@ -399,7 +535,7 @@ test("a fresh provider context can resume a card without attaching compaction te
     const [card] = service.list({}).tasks;
     assert.equal(card.id, first.id);
     assert.equal(card.needsLink, true);
-    const retry = { id: card.id, revision: card.revision, state: "review" };
+    const retry = { id: card.id, revision: card.revision, state: "deliver" };
     d.call(service.update(retry, again.current()), retry);
     d.answer("Ready");
     d.turn("resumed", "completed", "new-context");

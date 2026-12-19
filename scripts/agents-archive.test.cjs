@@ -272,25 +272,27 @@ test("manual browser mode archives locally, survives reloading and allows undo w
   assert.deepEqual(fs.readdirSync(d.events), []);
 });
 
-test("reopening via a verified delivery retains v1, rejects stale revisions and waits for user acceptance of v2", t => {
+test("an agent can reuse a title but never change a closed task, even by exact id", t => {
   const d = fixture(t), task = card("example", 200);
   d.put(task);
   const session = { root: d.root, thread: "chat", context() {},
     verify() { return { reply: { id: "v2", at: Date.now(), rev: "2", acceptedAt: null } }; } };
   const ctx = { run: { id: "test" }, active: { title: "App" } };
   const service = taskService(session);
-  assert.throws(() => service.update({ id: task.id, state: "review", revision: 1 }, ctx), /revision/);
-  const receipt = service.update({ id: task.id, state: "review", revision: 200 }, ctx);
+  for (const revision of [1, 200]) {
+    assert.throws(() => service.update({ id: task.id, state: "deliver", revision }, ctx), /closed/);
+  }
+  const receipt = service.update({ title: task.title, state: "deliver" }, ctx);
   assert.ok(receipt.pending);
   const v2 = taskService(session).list({}).tasks[0];
-  assert.equal(v2.id, task.id);
-  assert.equal(v2.state, "review");
-  assert.equal(v2.versions, 2);
-  assert.equal(service.list({ archived: true }).total, 0);
-  const current = d.store.select({ id: task.id }).tasks[0];
-  assert.deepEqual(current.versions.map(v => v.acceptedAt), [200, null]);
+  assert.notEqual(v2.id, task.id);
+  assert.equal(v2.state, "replied");
+  assert.equal(v2.versions, 1);
+  assert.equal(service.list({ archived: true }).total, 1);
+  assert.deepEqual(d.store.select({ id: task.id }).tasks[0], task);
+  const current = d.store.select({ id: v2.id }).tasks[0];
   d.put({ ...current, state: "done", updatedAt: current.updatedAt + 10 }, current, "agent");
-  assert.equal(service.list({}).tasks[0].state, "review");
+  assert.equal(service.list({}).tasks[0].state, "replied");
 });
 
 test("ordinary repeated queries do not reread history or regenerate the web index", t => {
