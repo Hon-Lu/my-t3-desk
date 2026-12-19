@@ -49,6 +49,29 @@ function sidebarActions(js, drafts) {
   };
 }
 
+// Resolve T3's own tree and request selectors from the panel that imports them.
+// Local names vary per chunk, so take the shared module's export names.
+function subagentImports(chat, owner) {
+  const [, overview] = one(chat,
+    /=([\w$]+)\(\{currentThreadId:[\w$]+,projection:[\w$]+,shells:[\w$]+,reopenedRemoteTaskIds:/g,
+    "subagent overview");
+  const [, request] = one(chat,
+    /===null\?null:([\w$]+)\([\w$]+\),[^;]{1,100};let .{1,130}===\x60approval\x60\?[^;]{1,210}===\x60user_input\x60\?/g,
+    "subagent request");
+  const source = "./" + owner;
+  const bindings = new Map();
+  for (const [, list, file] of chat.matchAll(/import\{([^}]+)\}from"([^"]+)"/g)) {
+    if (file !== source) continue;
+    for (const entry of list.split(",")) {
+      const [name, local = name] = entry.split(" as ");
+      bindings.set(local, name);
+    }
+  }
+  if (!bindings.has(overview) || !bindings.has(request)) throw new Error("Unsupported T3 subagent imports.");
+  return "import{" + bindings.get(overview) + " as myT3Overview," +
+    bindings.get(request) + ' as myT3RequestKind}from"' + source + '";\n';
+}
+
 function patchMain(js, bundle, defaults = {}) {
   if (js.includes("myT3Agents")) throw new Error("Already patched Agents.");
   const [, query, registry, files] = one(
@@ -71,6 +94,7 @@ function patchMain(js, bundle, defaults = {}) {
     "shell atoms"
   );
   const [, detail] = one(js, /:([\w$]+)\.quietThreadAtom\([\w$]+\),[\w$]+\[0\]=/g, "thread detail");
+  const [, families] = one(js, /([\w$]+)\.familyAtom\([\w$]+\.environmentId,[\w$]+\.threadId\)/g, "thread families");
   const [, right] = one(
     js,
     /([\w$]+)\.getState\(\)\.openFile\([\w$]+\.threadRef,[\w$]+\.path,[\w$]+\.lineNumber\)/g,
@@ -122,6 +146,9 @@ function patchMain(js, bundle, defaults = {}) {
     projectAtoms,
     shells,
     detail,
+    families,
+    overview: "myT3Overview",
+    subagentRequest: "myT3RequestKind",
     right,
     shell,
     present,
@@ -163,7 +190,7 @@ function patchDraft(js) {
 function prepareAgents(source, runtime) {
   const dir = path.join(__dirname, "..", "src", "agents");
   const read = (name) => fs.readFileSync(path.join(dir, name), "utf8");
-  const modules = ["locale", "data", "setup", "memory", "journal", "bridge", "panels", "surfaces", "app"].map(
+  const modules = ["locale", "data", "setup", "memory", "journal", "workflow", "bridge", "activity", "trial", "replies", "panels", "surfaces", "app"].map(
     (name) =>
       "const " +
       name +
@@ -174,7 +201,7 @@ function prepareAgents(source, runtime) {
   const bundle =
     "native=>{\n" +
     modules.join("\n") +
-    "\nreturn app.install(native,{...locale,...data,...setup,...memory,...journal,...bridge,...panels,...surfaces})}";
+    "\nreturn app.install(native,{...locale,...data,...setup,...memory,...journal,...workflow,...bridge,...activity,...trial,...replies,...panels,...surfaces})}";
   const assets = fs.readdirSync(path.join(source, "assets"));
   // Use the same driver fallback as getDefaultProviderInstanceModel while
   // an enabled provider is still loading its model catalog.
@@ -185,8 +212,11 @@ function prepareAgents(source, runtime) {
     /=\x60(gpt-[\w.-]+)\x60,.{0,240}?=\{\[[\w$]+\]:[\w$]+,\[[\w$]+\]:\x60(claude-[\w.-]+)\x60,\[[\w$]+\]:\x60auto\x60/g,
     "provider defaults"
   );
+  const chat = assets.filter((f) => /^ChatView-[\w-]+\.js$/.test(f));
+  if (chat.length !== 1) throw new Error("Expected exactly one T3 ChatView asset.");
+  const imports = subagentImports(fs.readFileSync(path.join(source, "assets", chat[0]), "utf8"), owner[0]);
   const patches = [
-    ["main", patchMain],
+    ["main", (...args) => imports + patchMain(...args)],
     ["ownerWindow", (js) => patchLaunch(js, one)],
     ["sourceControlAppAccessToast", patchDraft],
     ["PierreEntryIcon", patchStore],
@@ -203,4 +233,4 @@ function prepareAgents(source, runtime) {
   return { patches, css: ["app.css", "setup.css", "panels.css"].map(read).join("\n") };
 }
 
-module.exports = { prepareAgents, patchDraft, patchMain, sidebarActions };
+module.exports = { prepareAgents, patchDraft, patchMain, sidebarActions, subagentImports };

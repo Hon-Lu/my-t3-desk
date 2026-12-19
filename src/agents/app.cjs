@@ -112,6 +112,9 @@ function install(native, modules) {
     await save(input);
     if (previous && input.tools === false) await bridge.disable(previous);
   };
+  api.taskActivity = modules.createTaskActivity(native, schedule, modules);
+  api.taskTrial = modules.createTaskTrial(native, modules);
+  api.taskReplies = modules.createTaskReplies(native, api);
   api.taskChanged = bridge.record;
   api.taskHistory = bridge;
   api.taskRules = modules;
