@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const { bindSidebar } = require("./agents-sidebar.cjs");
 const { groupedChatKeys } = require("../src/agents/app.cjs");
 const {
-  chatSignal, signalCounts, chatShortcuts, startChatDrag,
+  chatSignal, signalCounts, chatShortcuts, startChatDrag, startTaskDrag,
 } = require("../src/agents/sidebar.cjs");
 const { translate } = require("../src/agents/locale.cjs");
 
@@ -164,6 +164,39 @@ test("only a plain primary drag of a saved chat uses the native reference sensor
   api.activeId = () => "changed";
   assert.equal(props.options.onDrop(point), false);
   assert.equal(calls.length, 3);
+});
+
+test("task drags share the native gesture but only drop into the main composer", () => {
+  const calls = [];
+  const native = {
+    sensor: class { constructor(props) { this.props = props; } },
+    distance: 6,
+    move: (p, label) => calls.push([p, label]),
+    finish: () => calls.push("finish"),
+    drop: () => assert.fail("a task is not a thread attachment"),
+  };
+  let over;
+  const doc = { elementFromPoint: (x, y) => x === 42 && y === 18 ? over : null };
+  const event = { isPrimary: true, button: 0, pointerType: "mouse", target: { ownerDocument: doc } };
+  const card = { id: "t", title: "Task" };
+  const insert = () => { calls.push("insert"); return true; };
+  for (const patch of [{ pointerType: "touch" }, { button: 2 }, { shiftKey: true }, { isPrimary: false }])
+    assert.equal(startTaskDrag(native, { ...event, ...patch }, card, insert), undefined);
+  const { props } = startTaskDrag(native, event, card, insert);
+  const point = { x: 42, y: 18 };
+  assert.equal(props.options.distance, 6);
+  props.onMove(point);
+  assert(!props.options.onDrop(point));
+  over = { closest: () => null };
+  assert(!props.options.onDrop(point));
+  let side = true;
+  over = { closest: selector => selector === "[data-thread-context-drop][data-chat-composer-form]"
+    ? { closest: key => key === "[data-side-chat-pane]" && side } : null };
+  assert(!props.options.onDrop(point));
+  side = false;
+  assert(props.options.onDrop(point));
+  props.options.onFinish();
+  assert.deepEqual(calls, [[point, { title: "Task", count: 1 }], "insert", "finish"]);
 });
 
 test("a drag cannot reference a source that disappeared or changed environments", () => {

@@ -32,8 +32,12 @@ function continuation(cards, run, message, at) {
       message.delegatedCompletion || message.workflowScript || message.idleCompaction) return;
   const open = cards.filter(t => t.state !== "done" && t.threadId === run.threadId);
   const text = message.text?.trimStart() || "";
-  const reference = /^\[(?:Task|任务)(?: · v\d+)?\] “/.test(text);
-  const targets = reference ? open.filter(t => text.replace(/^\[[^\]]+\] /, "").startsWith("“" + t.title + "”")) : open;
+  const reference = /^\[(?:Task|任务)(?: · v\d+)?\] “/.exec(text);
+  // A reference dropped from a different chat must not resume a local
+  // task that happens to have the same title.
+  const title = reference && text.slice(reference[0].length);
+  const targets = reference ? open.filter(t => title.startsWith(t.title + "”") &&
+    !/^(?: \(from “|（来自“)/.test(title.slice(t.title.length + 1))) : open;
   if (targets.length !== 1 || at <= targets[0].updatedAt) return;
   return targets[0].id;
 }

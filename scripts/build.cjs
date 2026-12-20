@@ -67,17 +67,18 @@ for (const name of fs.readdirSync(source, { recursive: true })) {
   else fs.writeFileSync(to, patches.get(name) ?? fs.readFileSync(from));
 }
 
-fs.writeFileSync(path.join(output, "codex.css"), css + "\n" + agents.css);
+const version = (contents) => createHash("sha256").update(contents).digest("hex").slice(0, 16);
+const stylesheet = css + "\n" + agents.css;
+fs.writeFileSync(path.join(output, "codex.css"), stylesheet);
 // Desktop reloads on index.html changes, so publish it last.
 const newline = html.includes("\r\n") ? "\r\n" : "\n";
-const link = '<link rel="stylesheet" href="/codex.css" />';
+const link = '<link rel="stylesheet" href="/codex.css?my-t3=' + version(stylesheet) + '" />';
 // Desktop enables code caching on its application protocol. The original Vite
 // filenames identify the upstream code, so give each patched module its own URL.
 const imports = {};
 for (const [name, js] of patches) {
   const url = "/" + name.split(path.sep).join("/");
-  const version = createHash("sha256").update(js).digest("hex").slice(0, 16);
-  imports[url] = url + "?my-t3=" + version;
+  imports[url] = url + "?my-t3=" + version(js);
 }
 const map = '<script type="importmap">' + JSON.stringify({ imports }) + "</script>";
 const build = randomUUID();

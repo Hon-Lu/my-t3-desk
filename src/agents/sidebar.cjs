@@ -124,23 +124,39 @@ function chatReference(api, agent, row) {
 }
 
 function startChatDrag(native, event, api, agent, row) {
-  if (row.draftId || !event.isPrimary || event.button !== 0 || event.pointerType === "touch" ||
-      event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (row.draftId) return;
   const reference = chatReference(api, agent, row);
+  return startReferenceDrag(native, event, agent.environmentId + ":" + row.id, row.title, point => {
+    const ref = reference();
+    return !!ref && native.drop(point, [ref]);
+  });
+}
+
+// Share the desktop gesture and ghost. A task is a draft reference, not a
+// thread attachment. Only the current chat's main composer owns that draft.
+function startTaskDrag(native, event, task, insert) {
+  const doc = event.target.ownerDocument;
+  return startReferenceDrag(native, event, "task:" + task.id, task.title, point => {
+    const form = doc.elementFromPoint(point.x, point.y)?.closest("[data-thread-context-drop][data-chat-composer-form]");
+    if (!form || form.closest("[data-side-chat-pane]")) return false;
+    return insert();
+  });
+}
+
+function startReferenceDrag(native, event, active, title, onDrop) {
+  if (!event.isPrimary || event.button !== 0 || event.pointerType === "touch" ||
+      event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
   const noop = () => {};
   return new native.sensor({
     event,
-    active: agent.environmentId + ":" + row.id,
+    active,
     options: {
       distance: native.distance,
       onAttach: noop,
       onFinish: native.finish,
-      onDrop(point) {
-        const ref = reference();
-        return !!ref && native.drop(point, [ref]);
-      },
+      onDrop,
     },
-    onMove: (point) => native.move(point, { title: row.title, count: 1 }),
+    onMove: (point) => native.move(point, { title, count: 1 }),
     onStart: noop,
     onPending: noop,
     onAbort: noop,
@@ -151,5 +167,5 @@ function startChatDrag(native, event, api, agent, row) {
 
 module.exports = {
   chatSignal, signalCounts, signalBadge, signalSummary,
-  chatShortcuts, startChatDrag,
+  chatShortcuts, startChatDrag, startTaskDrag,
 };

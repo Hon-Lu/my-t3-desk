@@ -61,6 +61,9 @@ test("one genuine sent follow-up continues one open task, multiple cards require
   for (const prefix of ["[Task · v1]", "[任务 · v1]", "[Task]"]) {
     const message = { text: prefix + " “Other” please continue" };
     assert.equal(identify([task, other], message), other.id);
+    for (const from of [" (from “Original”)", "（来自“原对话”）"]) {
+      assert.equal(identify([other], { text: prefix + " “Other”" + from + "\nPlease review" }), undefined);
+    }
     assert.equal(identify([task], message), undefined);
     assert.equal(identify([task, other, { ...other, id: "duplicate" }], message), undefined);
   }
@@ -150,6 +153,23 @@ test("a first unmarked reply needs no Agent action to close the whole task", () 
   assert.equal(done.closedAt, done.versions[0].acceptedAt);
   assert(validTask(done));
   assert.doesNotMatch(JSON.stringify(done), /Second/);
+});
+
+test("a completed task without a recoverable reply can close without inventing v1", () => {
+  const d = desktop();
+  const started = { ...task, state: "active", versions: [], runs: [], runId: undefined };
+  d.set([started]);
+  d.turn("completed", [], { messages: [user] });
+  assert.equal(d.model.phase(started), "replied");
+  const key = d.model.confirmation(started);
+  const closed = d.model.change(d.ctx, started, "accept", key);
+  assert.equal(closed.closedAt, closed.updatedAt);
+  assert.deepEqual(closed.versions, []);
+  assert(validTask(closed));
+  const accepted = taskEvent("close", started, closed);
+  assert.deepEqual(replayTasks([accepted], [started]).items, [closed]);
+  assert.deepEqual(replayTasks([{ ...accepted, by: "agent" }], [started]).items, [started]);
+  assert(!validTask({ ...closed, versions: task.versions }));
 });
 
 test("stale confirmation cannot close an edited answer, newly running turn or superseded delivery", () => {

@@ -1,12 +1,12 @@
 "use strict";
 
-// Shared by the panel and the local tools. Archiving is a view of the last
-// accepted delivery. Crossing the cutoff never writes a task or changes its id.
+// Archiving is a view of the task's closure, including cards without a delivery.
+// Crossing the cutoff never writes a task or changes its id.
 const retention = 30 * 24 * 60 * 60 * 1000;
 
 function acceptedAt(task) {
   if (task?.state !== "done") return null;
-  return task.versions.at(-1)?.acceptedAt ?? task.updatedAt;
+  return task.closedAt ?? task.versions.at(-1)?.acceptedAt ?? task.updatedAt;
 }
 
 function archived(task, now = Date.now()) {
@@ -115,7 +115,7 @@ function validTask(task) {
     (task.runId == null || (typeof task.runId === "string" && task.runId.length > 0 && task.runId.length <= 256)) &&
     ["ask", "check", "active", "done"].includes(task.state) &&
     (task.closedAt == null || (task.state === "done" && task.closedAt === task.updatedAt &&
-      task.versions?.at?.(-1)?.acceptedAt === task.closedAt)) &&
+      (task.versions?.length === 0 || task.versions?.at?.(-1)?.acceptedAt === task.closedAt))) &&
     (task.deferredRun == null || reference(task.deferredRun)) &&
     (task.note == null || (typeof task.note === "string" && task.note.length <= 360)) &&
     Array.isArray(task.versions) && task.versions.every(v =>

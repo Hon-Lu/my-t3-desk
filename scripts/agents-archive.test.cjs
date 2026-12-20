@@ -471,7 +471,7 @@ test("browser archive is lazy, releases history, keeps closed cards read-only an
   const linked = model.change(ctx, { title: old.title, state: "check" }, "create", updated);
   assert.notEqual(linked.id, old.id);
   assert.equal(model.count(), 0);
-  const accepted = model.change(ctx, linked, "accept");
+  const accepted = model.change(ctx, linked, "accept", model.confirmation(linked));
   assert.equal(model.count(), 0);
   await new Promise(resolve => setImmediate(resolve));
   d.store.maintain();

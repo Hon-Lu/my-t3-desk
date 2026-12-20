@@ -129,6 +129,11 @@
     scrollbar-width: thin;
     scrollbar-color: color-mix(in srgb, var(--p-fg) 18%, transparent) transparent;
   }
+  .mta-p-archive:not(:empty) {
+    flex: none;
+    padding: 3px 16px;
+    border-top: 1px solid var(--p-edge);
+  }
   footer {
     flex: none;
     justify-content: flex-end;
@@ -220,12 +225,14 @@
     background: color-mix(in srgb, var(--p-accent) 12%, transparent);
     color: var(--p-accent);
   }
-  button.mta-p-item, button.mta-p-item:enabled:hover {
+  button.mta-p-item {
     display: block;
     padding: 10px 6px 11px;
     font-size: 14px;
     line-height: 21px;
     font-weight: 400;
+  }
+  button.mta-p-item, button.mta-p-item:enabled:hover {
     color: var(--p-fg);
     background: none;
   }
@@ -489,7 +496,32 @@
     top: calc(50% - 2.5px);
   }
   .mta-p-task { flex-wrap: wrap; }
-  .mta-p-task > .mta-p-family { flex: 0 0 100%; padding: 0 4px 7px; margin-top: -11px; }
+  /* Separate buttons for details and the chat. Keep the timestamp and gaps
+     in the details hit area without nesting interactive elements. */
+  .mta-p-task-body { position: relative; padding-bottom: 11px; }
+  .mta-p-task-body > button.mta-p-item { width: 100%; padding-bottom: 0; }
+  .mta-p-task-body > .mta-p-item::after { content: ""; position: absolute; inset: 0; }
+  .mta-p-task-body > .mta-p-meta { margin-inline: 6px; white-space: nowrap; }
+  button.mta-p-card-chat {
+    position: relative;
+    gap: 3px;
+    padding: 4px 2px;
+    margin: -4px -2px;
+    font: inherit;
+    color: inherit;
+  }
+  button.mta-p-card-chat, button.mta-p-card-chat .mta-p-clip { text-decoration: none; }
+  .mta-p-card-chat svg { width: 12px; height: 12px; stroke-width: 2; }
+  button.mta-p-card-chat:is(:enabled:hover, :focus-visible) {
+    color: var(--p-fg);
+    background: none;
+  }
+  button.mta-p-card-chat:enabled:hover .mta-p-clip {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  button.mta-p-card-chat:focus-visible { outline-offset: 0; }
+  .mta-p-task > .mta-p-family { position: relative; flex: 0 0 100%; padding: 0 4px 7px; margin-top: -11px; }
   .mta-p-reading > .mta-p-family { margin: 0 0 5px; }
   .mta-p-family {
     --step: 20px;
@@ -710,6 +742,15 @@
     }
   }
   @container (max-width: 310px) {
+    /* Keep long chat names readable next to the version and start time. */
+    .mta-p-task-body > .mta-p-meta:has(.mta-p-last-delivery + span) {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      row-gap: 2px;
+      .mta-p-card-chat { grid-column: 1 / -1; justify-self: start; max-width: 100%; }
+      .mta-p-last-delivery > span { display: none; }
+      .mta-p-last-delivery + span { white-space: normal; }
+    }
     button.mta-p-task-tab { flex: 1 1 auto; }
     .mta-p-task-tab .mta-p-dot { left: calc(100% + 3px); }
   }
@@ -731,7 +772,7 @@
   @container (max-width: 335px) {
     .mta-p-content { padding: 8px 10px 16px; }
     .mta-p-agent { max-width: 30%; }
-    .mta-p-head, .mta-p-help, footer { padding-inline: 10px; }
+    .mta-p-head, .mta-p-help, .mta-p-archive:not(:empty), footer { padding-inline: 10px; }
     button.mta-p-tab { padding-inline: 3px; gap: 3px; }
     .mta-p-fresh { font-size: 0; gap: 0; }
   }

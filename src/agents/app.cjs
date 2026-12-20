@@ -129,6 +129,7 @@ function install(native, modules) {
     railIcon: icon,
     sidebarThreads: (a) => api.threads(a, (row) => modules.chatSignal(native.sidebar, row, ui.gt, t)),
     signalBadge: modules.signalBadge,
+    startTaskDrag: (event, task, insert) => modules.startTaskDrag(native.sidebar, event, task, insert),
     signalSummary: (rows) => modules.signalSummary(rows, t),
     age: (date) => age(date, cn()),
     popup,
