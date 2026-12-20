@@ -493,10 +493,7 @@ test("the protocol exposes exactly three tools, cannot accept, schedule, pass pa
   const update = tools.find(tool => tool.name === "task_update");
   assert.deepEqual(update.inputSchema.properties.state.enum, ["active", "decision", "deliver"]);
   assert.doesNotMatch(instructions + update.description, /\breview\b/);
-  assert.match(instructions, /task_update.*multi-step.*deliver.*prototypes.*reports.*code/);
-  assert.match(instructions, /Reuse matching open tasks via task_list/);
-  assert.match(update.description, /deliver.*prototype during discussion/);
-  assert.match(update.description, /Skip routine chat/);
+  assert.match(instructions, /Only users accept.*Don't schedule unless asked/);
   validate("task_update", { state: "deliver", title: "Report" });
   for (const args of [{ state: "done" }, { state: "delete" }, { state: "active", title: "x".repeat(101) },
       { state: "deliver", accepted: true }, { state: "deliver", revision: -1 }])
@@ -504,6 +501,18 @@ test("the protocol exposes exactly three tools, cannot accept, schedule, pass pa
   assert.throws(() => validate("memory_lookup", { source: "agent", path: "/private" }));
   assert.throws(() => validate("memory_lookup", { source: "Peer", account: "work" }));
   assert.throws(() => validate("schedule", {}));
+});
+
+test("task guidance tracks user goals, reuses open cards and skips routine steps", () => {
+  const { description } = tools.find(tool => tool.name === "task_update");
+  assert.doesNotMatch(instructions + description, /multi-step/i);
+  assert.match(instructions, /task_update.*user goal.*worth tracking/);
+  assert.match(instructions, /Reuse open tasks.*task_list/);
+  assert.match(instructions, /No new tasks.*chat.*trivial edits.*routine Git.*PR.*install/);
+  assert.match(description, /prototypes.*reports.*explicit tracking.*blockers/);
+  assert.match(description, /task_list.*id \+ revision.*same open goal.*title/);
+  assert.match(description, /Never reopen accepted tasks/);
+  assert.match(description, /active.*wait.*decision \+ question.*deliver.*tracked result/);
 });
 
 test("stdio exposes no instructions or tools to an unrelated client and handles discovery and a real list", async t => {
@@ -527,7 +536,7 @@ test("stdio exposes no instructions or tools to an unrelated client and handles 
     const [init, list, result] = response.trim().split("\n").map(s => JSON.parse(s).result);
     const ok = name !== "terminal";
     assert.equal(init.instructions, ok ? instructions : undefined);
-    assert.equal(list.tools.length, ok ? 3 : 0);
+    assert.deepEqual(list.tools, ok ? tools : []);
     assert.equal(!!result.isError, !ok);
     if (ok) assert.deepEqual(JSON.parse(result.content[0].text).tasks, []);
   }
@@ -689,6 +698,7 @@ test("Claude discovers the correct native scope even before the first note, with
     const init = await request("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "claude-code" } });
     assert.equal(init.instructions, instructions);
     assert(!init.instructions.includes(d.peer));
+    assert.deepEqual((await request("tools/list", {})).tools, tools);
     const result = await request("tools/call", { name: "memory_lookup", arguments: args });
     assert(!result.isError);
     const answer = JSON.parse(result.content[0].text);
