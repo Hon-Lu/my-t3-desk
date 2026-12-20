@@ -392,6 +392,32 @@ function createBridge(api, native, modules) {
     return true;
   }
 
+  // Ordinary turns refresh their own grant. Bring already running or waiting
+  // turns up to date on a settings change without touching historical chats.
+  async function syncFolders(a) {
+    if (!active(a) || a.tools === false) return;
+    return serial(a, async () => {
+      const snapshot = native.registry.get(native.threadCommands.snapshotAtom(a.environmentId));
+      const chats = new Set(a.chats);
+      for (const row of snapshot?.threads ?? []) {
+        if (!chats.has(row.id) || !safe(row.id) || row.projectId !== a.projectId ||
+            !["running", "waiting"].includes(row.latestRun?.status)) continue;
+        try {
+          const file = chatFile(row.id);
+          const grant = await read(a, file);
+          if (!grant || grant.disabled || grant.agent !== a.id || grant.project !== a.projectId ||
+              grant.thread !== row.id || grant.environment !== a.environmentId || grant.root !== a.path) continue;
+          await write(a, file, { ...grant, excludedFolders: a.excludedFolders });
+        } catch {
+          // The local selection is already saved. One failed refresh must
+          // not prevent other active chats from receiving it.
+          warn("folders:" + a.id, "Memory settings saved. Some chats will refresh on their next turn.",
+            "记忆设置已保存。部分对话将在下一轮更新。");
+        }
+      }
+    });
+  }
+
   async function disable(a) {
     if (!active(a)) return;
     return serial(a, async state => {
@@ -454,7 +480,8 @@ function createBridge(api, native, modules) {
         if (!state.last || api.store(journalKey(a)).pending.length) await sync(a, state, "turn");
         const account = role.identified ? await hash(role.memoryAccount) : null;
         await write(a, chatFile(thread.id), { agent: a.id, project: a.projectId, root: a.path,
-          thread: thread.id, environment: a.environmentId, provider: role.provider, instance, account, home: role.memoryBase });
+          thread: thread.id, environment: a.environmentId, provider: role.provider, instance, account,
+          home: role.memoryBase, excludedFolders: latest.excludedFolders });
         state.last = Date.now();
         if (draft) return { ...target, input: { ...input, myT3AgentTools: true } };
         await switches(a, shell(thread.id), true);
@@ -490,7 +517,7 @@ function createBridge(api, native, modules) {
     }
     if (Date.now() - state.last > (idle ? 45000 : 9000)) refresh();
   }
-  return { prepareTurn, observe, record, stopped, resume, disable, referenceId, available: active, history,
+  return { prepareTurn, observe, record, stopped, resume, disable, syncFolders, referenceId, available: active, history,
     archivedTask: (ctx, id) => scope(ctx.agent).archive?.get(id),
     archivedLink: (ctx, match) => {
       const archive = scope(ctx.agent).archive;

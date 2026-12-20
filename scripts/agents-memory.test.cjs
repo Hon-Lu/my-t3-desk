@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const vm = require("node:vm");
-const { readMemories } = require("../src/agents/memory.cjs");
+const { readMemories, memoryFolders } = require("../src/agents/memory.cjs");
 
 const sources = [
   { name: "Shipping", path: "C:\\Work\\Shipping" },
@@ -355,6 +355,26 @@ test("no provider fallback, unscoped reads or network directories", async () => 
   assert.deepEqual(await readMemories({ ...api, provider: "codex", sources: [] }), []);
   assert.ok([...invalid, ...unknown].every((row) => row.error));
   assert.equal(calls, 0);
+});
+
+test("automatic memory sources must be unique child paths, explicit links retain their aliases", () => {
+  const auto = path => ({ name: "repo", path, discovered: true });
+  const explicit = { name: "My alias", path: "D:/Other" };
+  const good = auto("C:/HOME/App");
+  const rows = [good, auto("c:\\home\\app\\"), auto("C:/home/app2"), auto("C:/home-old/a"),
+    auto("C:/home/../other"), auto("C:/home"), auto("C:/Home//bad"), auto("D:/Other"), explicit];
+  assert.deepEqual(memoryFolders("C:\\home\\", rows, ["C:/home/app2/"]), [good, explicit]);
+  assert.deepEqual(memoryFolders("/work", [auto("/work/a"), auto("/work/A")], ["/work/A"]), [auto("/work/a")]);
+});
+
+test("hiding a colliding Claude source cannot expose its notes through the other name", async () => {
+  let reads = 0;
+  const rows = await readMemories({
+    provider: "claude", sources: [{ path: "C:/Team/a-b" }], excludedFolders: ["c:/team/a_b"],
+    readFile: async () => { reads++; return file("Private details"); },
+  });
+  assert.equal(reads, 0);
+  assert.match(rows[0].error, /Multiple project paths/);
 });
 
 test("Claude project-folder collisions never merge memories across sources", async () => {

@@ -3,6 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
+const { memoryFolders } = require("../agents/memory.cjs");
 const { revision } = require("../agents/journal.cjs");
 
 const SERVER = "my_t3_agents";
@@ -51,7 +52,7 @@ function createSession({ home, environment, agent, project, thread = process.env
         grant.project !== project || key(target.workspace_root) !== key(base) || key(base) !== key(grant.root) ||
         grant.instance !== active.providerInstanceId || !["codex", "claude"].includes(grant.provider))
       reject("This thread is not an enrolled top-level Agent chat.");
-    return { grant, active, folders: JSON.parse(target.tracked_folders_json || "[]").filter(f => !f.discovered) };
+    return { grant, active, folders: memoryFolders(base, JSON.parse(target.tracked_folders_json || "[]"), grant.excludedFolders) };
   }
   function runById(id) {
     return row("SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id=? AND run_id=?", thread, id);

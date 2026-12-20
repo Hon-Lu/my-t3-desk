@@ -588,6 +588,47 @@ for (const version of ["v1", "v2"]) {
   });
 }
 
+for (const provider of ["codex", "claude"]) {
+  test(provider + " lookup follows discoveries and exclusions in an existing MCP session", async t => {
+    const d = demo(t, provider);
+    const child = { name: "OneID", path: path.join(d.base, "OneID"), discovered: true };
+    const next = { name: "Backend", path: path.join(d.base, "services", "Backend"), discovered: true };
+    const publish = (...rows) => d.db.prepare("UPDATE projection_projects SET tracked_folders_json=?")
+      .run(JSON.stringify([...rows, ...d.folders]));
+    for (const f of [child, next]) {
+      fs.mkdirSync(path.join(f.path, ".git"), { recursive: true });
+      if (provider === "claude") put(path.join(d.native, "projects", f.path.replace(/[^a-z0-9]/gi, "-"),
+        "memory", "topic.md"), "# " + f.name + " note");
+    }
+    if (provider === "codex") put(path.join(d.native, "memories", "MEMORY.md"),
+      index(child.path, ["OneID note"]) + index(next.path, ["Backend note"]));
+    await assert.rejects(memory(d, { source: child.name }), /exact/);
+    publish(child);
+    const [note] = (await memory(d, { source: child.name })).entries;
+    assert.equal(note.summary, "OneID note");
+    put(d.registration, { ...d.grant, excludedFolders: [child.path] });
+    await assert.rejects(memory(d, { source: child.name, id: note.id }), /exact/);
+    publish(child, next);
+    assert.equal((await memory(d, { source: next.name })).entries[0].summary, "Backend note");
+    await assert.rejects(memory(d, { source: child.name }), /exact/);
+    assert.deepEqual((await memory(d, { source: "Peer" })).entries, []);
+    put(d.registration, d.grant);
+    assert.equal((await memory(d, { source: child.name, id: note.id })).entries[0].id, note.id);
+    publish(next);
+    await assert.rejects(memory(d, { source: child.name }), /exact/);
+  });
+}
+
+test("Claude lookup also refuses a hidden sibling with the same native memory path", async t => {
+  const d = demo(t, "claude");
+  const children = ["a_b", "a-b"].map(name => ({ name, path: path.join(d.base, name), discovered: true }));
+  for (const child of children) fs.mkdirSync(path.join(child.path, ".git"), { recursive: true });
+  d.db.prepare("UPDATE projection_projects SET tracked_folders_json=?").run(JSON.stringify(children));
+  put(d.registration, { ...d.grant, excludedFolders: [children[1].path] });
+  await assert.rejects(memory(d, { source: "a_b" }), /cannot be verified/);
+  await assert.rejects(memory(d, { source: "a-b" }), /exact/);
+});
+
 test("unknown accounts, ambiguous folder names, changed profiles and memory paths fail closed", async t => {
   const d = demo(t);
   assert.throws(() => profile(d.session, { ...d.grant, account: null }), /off/);

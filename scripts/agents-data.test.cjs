@@ -175,9 +175,12 @@ function fixture(t) {
     () => ui,
     () => {},
     () => {},
-    async (options) => {
-      state.readOptions = options;
-      return options.sources.map((s) => ({ ...s, entries: [] }));
+    {
+      memoryFolders: require("../src/agents/memory.cjs").memoryFolders,
+      async readMemories(options) {
+        state.readOptions = options;
+        return options.sources.map((s) => ({ ...s, entries: [] }));
+      },
     }
   );
   const api = connect();
@@ -229,6 +232,54 @@ test("new workspaces use the normal project, folder and file APIs and open a bla
   assert.equal(api.current().thread.provider, "claude");
   assert.equal(api.current().agent.main, "t1");
   assert.equal(api.current().agent.folders.length, 1);
+});
+
+test("discoveries follow T3 live, while opt-outs survive reconnects and never untrack anything", async t => {
+  const { state, register, api, catalog, connect } = fixture(t);
+  const one = { name: "OneId", path: "C:\\app\\OneID", discovered: true };
+  const two = { name: "Backend", path: "C:/app/services/backend", discovered: true };
+  const external = { name: "Alias", path: "D:\\Projects\\external" };
+  const manual = { originalFolders: [external], folders: [external] };
+  state.project.trackedFolders = [one, external];
+  await register(manual);
+  const { id } = api.agents()[0];
+  catalog.settings.providerInstances = { claudeAgent: { config: { homePath: "C:\\Claude Work" } } };
+  const sources = async client => {
+    await client.memories();
+    return state.readOptions.sources.map(f => f.name);
+  };
+  assert.deepEqual(await sources(api), ["Release", "OneId", "Alias"]);
+  await register({ ...manual, id, excludedFolders: ["c:/APP/oneid/"], originalExcludedFolders: [] });
+  state.project.trackedFolders = [two, external];
+  const other = connect();
+  assert.deepEqual(await sources(other), ["Release", "Backend", "Alias"]);
+  state.project.trackedFolders = [{ ...one, name: "Renamed" }, two, external];
+  assert.deepEqual(await sources(other), ["Release", "Backend", "Alias"]);
+  assert.deepEqual(other.projects()[0].folders, state.project.trackedFolders);
+  assert.deepEqual(state.readOptions.excludedFolders, ["c:/app/oneid"]);
+  await assert.rejects(register({ ...manual, id, originalExcludedFolders: [] }), /Linked folders/);
+  await register({ ...manual, id, excludedFolders: [], originalExcludedFolders: ["c:/app/oneid"] });
+  assert.deepEqual(await sources(api), ["Release", "Renamed", "Backend", "Alias"]);
+  assert.deepEqual(state.writes, []);
+  await register({ ...manual, id, folders: [one, external, { name: "Next", path: "D:/next" }] });
+  assert.deepEqual(state.writes.map(w => w.op), ["update"]);
+  assert.deepEqual(state.writes[0].input.trackedFolders, [external, { name: "Next", path: "D:\\next" }]);
+});
+
+test("T3 can discover a requested child while creating a new home", async t => {
+  const { state, register, api } = fixture(t);
+  state.contents = null;
+  state.afterRead = () => {
+    const added = state.projects.find(p => p.workspaceRoot === "C:\\new");
+    if (added) added.trackedFolders = [
+      { name: "API", path: "C:\\new\\api", discovered: true },
+      { name: "Docs", path: "C:\\new\\docs", discovered: true },
+    ];
+  };
+  await register({ projectId: null, path: "C:/new", original: null, instructions: "# Release",
+    folders: [{ name: "API alias", path: "C:/new/api" }] });
+  assert.deepEqual(api.current().agent.folders.map(f => f.name), ["API", "Docs"]);
+  assert.deepEqual(state.writes.map(w => w.op), ["create", "write"]);
 });
 
 test("a missing link leaves the home available for an immediate retry", async (t) => {

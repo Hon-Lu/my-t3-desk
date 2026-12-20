@@ -68,7 +68,7 @@ function errorText(cause) {
   );
 }
 
-function createData(native, getUI, changed, toast, readMemories) {
+function createData(native, getUI, changed, toast, { readMemories, memoryFolders }) {
   const { registry, files, present, drafts } = native;
   const env = () => getUI().environmentId;
   const config = () => registry.get(present.serverConfigsAtom).get(env());
@@ -99,7 +99,7 @@ function createData(native, getUI, changed, toast, readMemories) {
     saveRecords(list.map((a) => (a.id === id ? { ...a, ...update } : a)));
   }
 
-  function projects() {
+  function projects(exclusions) {
     return registry
       .get(native.projectAtoms.projectsAtom)
       .filter((p) => p.environmentId === env() && p.archivedAt == null && p.workspaceRoot)
@@ -108,14 +108,14 @@ function createData(native, getUI, changed, toast, readMemories) {
         environmentId: p.environmentId,
         name: p.title,
         path: p.workspaceRoot,
-        folders: (p.trackedFolders ?? [])
-          .filter((f) => !f.discovered)
-          .map(({ name, path }) => ({ name, path })),
+        folders: memoryFolders(p.workspaceRoot, p.trackedFolders ?? [], exclusions?.get(p.id)),
       }));
   }
   function agents() {
-    const available = new Map(projects().map((p) => [p.id, p]));
-    return records().map((a) => {
+    const saved = records();
+    const exclusions = new Map(saved.map(a => [a.projectId, a.excludedFolders]));
+    const available = new Map(projects(exclusions).map((p) => [p.id, p]));
+    return saved.map((a) => {
       const p = available.get(a.projectId);
       return p
         ? { ...a, path: p.path, environmentId: p.environmentId, folders: p.folders }
@@ -429,7 +429,9 @@ function createData(native, getUI, changed, toast, readMemories) {
     const projectId = input.projectId || crypto.randomUUID();
     const normalize = (path) =>
       config()?.environment.platform.os === "windows" ? path.replaceAll("/", "\\") : path;
-    const requested = input.folders.map((f) => ({ name: f.name, path: normalize(f.path) }));
+    const manual = folders => folders.filter(f => !f.discovered);
+    const requested = manual(input.folders).map((f) => ({ name: f.name, path: normalize(f.path) }));
+    const excludedFolders = [...new Set((input.excludedFolders ?? previous?.excludedFolders ?? []).map(pathKey))].sort();
     const lookup = () => projects().find((p) => p.id === projectId);
     if (!existing) {
       const workspaceRoot = normalize(input.path);
@@ -459,8 +461,14 @@ function createData(native, getUI, changed, toast, readMemories) {
       if (!project || environmentId !== env() || pathKey(project.path) !== pathKey(input.path)) {
         throw new Error("Project unavailable or moved. Check the folder in T3.");
       }
-      if (input.id && !agentById(input.id)) throw new Error("This agent has been removed.");
-      if (agents().some((a) => a.id !== input.id && a.projectId === projectId))
+      const saved = records();
+      if (input.id) {
+        const agent = saved.find(a => a.id === input.id);
+        if (!agent) throw new Error("This agent has been removed.");
+        if (input.originalExcludedFolders && JSON.stringify(input.originalExcludedFolders) !== JSON.stringify(agent.excludedFolders ?? []))
+          throw new Error("Linked folders changed in T3. Reopen to review them.");
+      }
+      if (saved.some((a) => a.id !== input.id && a.projectId === projectId))
         throw new Error("This project already has an agent.");
       return project;
     }
@@ -474,11 +482,17 @@ function createData(native, getUI, changed, toast, readMemories) {
       );
     }
     pending(project);
-    if (!sameFolders(validate().folders, existing ? input.originalFolders : requested))
+    // T3 merges discoveries into its projection, even on initial creation.
+    // Never send that merged list back through the replace-all update API.
+    const current = validate().folders;
+    const auto = new Set(current.filter(f => f.discovered).map(f => pathKey(f.path)));
+    const links = requested.filter(f => !auto.has(pathKey(f.path)));
+    const added = manual(current);
+    if (!sameFolders(added, existing ? manual(input.originalFolders) : links))
       throw new Error("Linked folders changed in T3. Reopen to review them.");
-    const changedFolders = existing && !sameFolders(requested, project.folders);
+    const changedFolders = existing && !sameFolders(links, added);
     if (changedFolders) {
-      await run(files.update, { projectId, trackedFolders: requested }, environmentId);
+      await run(files.update, { projectId, trackedFolders: links }, environmentId);
     }
     if (input.instructions !== latest) {
       if (changedFolders && (await read(project)) !== latest)
@@ -495,6 +509,7 @@ function createData(native, getUI, changed, toast, readMemories) {
       ...(input.tools === undefined ? {} : { tools: input.tools }),
       provider: input.provider,
       path: project.path,
+      excludedFolders,
     };
     if (previous) return patch(id, fields);
     saveRecords([
@@ -565,6 +580,7 @@ function createData(native, getUI, changed, toast, readMemories) {
       provider: ctx.thread.provider,
       codexVersion: "auto",
       sources,
+      excludedFolders: a.excludedFolders,
       home,
       readFile: (input) => run(files.readFile, input, ctx.environmentId, true),
       listEntries: (input) => run(files.listEntries, input, ctx.environmentId, true),

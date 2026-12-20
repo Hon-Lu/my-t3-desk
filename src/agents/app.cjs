@@ -104,7 +104,7 @@ function install(native, modules) {
     () => ui,
     schedule,
     toast,
-    modules.readMemories
+    modules
   );
   Object.assign(api, { locale, translate: t });
   const bridge = modules.createBridge(api, native, modules);
@@ -113,6 +113,9 @@ function install(native, modules) {
     const previous = input.id && api.agents().find(a => a.id === input.id);
     await save(input);
     if (previous && input.tools === false) await bridge.disable(previous);
+    else if (previous && JSON.stringify(previous.excludedFolders ?? []) !== JSON.stringify(input.excludedFolders ?? [])) {
+      await bridge.syncFolders(api.agents().find(a => a.id === input.id));
+    }
   };
   api.taskActivity = modules.createTaskActivity(native, schedule, modules);
   api.taskTrial = modules.createTaskTrial(native, modules);
@@ -457,7 +460,10 @@ function install(native, modules) {
     if (!ready) {
       ready = true;
       const watch = (atom) => native.registry.subscribe(atom, schedule);
-      watch(native.projectAtoms.projectsAtom);
+      native.registry.subscribe(native.projectAtoms.projectsAtom, () => {
+        schedule();
+        setup.refresh();
+      });
       watch(native.shells.threadShellsAtom);
       native.sidebar.visits.subscribe((next, prev) => {
         if (next.threadLastVisitedAtById !== prev.threadLastVisitedAtById) schedule();

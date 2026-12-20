@@ -224,7 +224,9 @@ dialog.mta-setup {
     border-radius: 4px;
     background: var(--field);
   }
-  #mta-options .mta-check { margin-left: auto; }
+  #mta-options .mta-check, #mta-options .mta-auto { margin-left: auto; }
+  #mta-options .mta-auto { flex: none; color: var(--muted-ink); font-size: 12px; }
+  #mta-options .mta-auto + .mta-check { margin-left: 0; }
   [aria-checked=true] .mta-check, :is(#mta-confirm, #mta-tools):checked + .mta-check {
     background: var(--primary);
     color: var(--primary-foreground);

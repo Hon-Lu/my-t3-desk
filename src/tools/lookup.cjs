@@ -91,8 +91,9 @@ async function lookup(session, ctx, args) {
   const root = provider === "claude" ? folderRoot(source.path) : source.path;
   if (provider === "claude") {
     const encode = p => key(p).replace(/[^a-z0-9]/gi, "-");
-    for (const f of [{ path: grant.root }, ...folders]) {
-      if (key(f.path) !== key(source.path) && encode(f.path) === encode(root) && key(f.path) !== key(root))
+    const paths = [grant.root, ...folders.map(f => f.path), ...(grant.excludedFolders ?? [])];
+    for (const file of paths) {
+      if (key(file) !== key(source.path) && encode(file) === encode(root) && key(file) !== key(root))
         disabled();
     }
     for (const file of [path.join(home, "settings.json"), ...new Set([grant.root, source.path, root].flatMap(p =>

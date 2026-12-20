@@ -411,7 +411,7 @@ function setupTemplate(edit, projects, t = setupLanguage("en"), railIcon) {
         </label>
         <div class="mta-bar"><span>${icon("folder")}${t("Folders from T3", "T3 提供的文件夹")}</span>${button("paths", t("Show paths", "显示路径"))}</div>
         <div id="mta-folders"></div>
-        <p>${t("T3 supplies folder paths at runtime. Use project notes to explain how the projects work together.", "T3 会在运行时提供文件夹路径。你可以在项目说明里写明各项目之间的关系。")}</p>
+        <p id="mta-folder-hint">${t("T3 supplies folder paths at runtime. Use project notes to explain how the projects work together.", "T3 会在运行时提供文件夹路径。你可以在项目说明里写明各项目之间的关系。")}</p>
       </aside>
     </div>
     <footer>
@@ -461,7 +461,7 @@ function moveChoiceFocus(event) {
 }
 
 function createSetup(api) {
-  let active;
+  let active, refresh;
   function open(agent = null) {
     if (active?.open) return;
     // The previous dialog's queued close event can leave its old title in the accessibility tree.
@@ -488,6 +488,7 @@ function createSetup(api) {
     const action = (key) => modal.querySelector(`[data-mta-action="${key}"]`);
     const name = get("name"), path = get("home"), purpose = get("purpose"), notes = get("notes");
     const confirm = get("confirm");
+    const folderHint = get("folder-hint").textContent;
     get("tools").checked = agent?.tools !== false;
     const notesButton = action("notes");
     notesButton.setAttribute("aria-controls", "mta-notes-box");
@@ -498,6 +499,16 @@ function createSetup(api) {
     if (!Number.isInteger(face) || !pictures[face]) face = 0;
     let provider = providers.includes(agent?.provider) ? agent.provider : "default";
     let project, existing = false, original = null, originals = [], folders = [], options = [];
+    let automatic = new Map(), excluded = new Set();
+    const selected = () => [...automatic.values()].filter(f => !excluded.has(pathKey(f.path))).concat(folders);
+    function updateAutomatic(source) {
+      automatic = new Map((source?.folders ?? []).filter(f => f.discovered).map(f => [pathKey(f.path), f]));
+      folders = folders.filter(f => !automatic.has(pathKey(f.path)));
+      get("folder-hint").textContent = automatic.size
+        ? t("Uncheck an Auto project to hide it from Memory and agent lookups. T3 still provides file access.",
+            "T3 发现新项目后会自动加入。取消勾选自动项目仅影响记忆面板和智能体的记忆查询，不改变文件访问权限。")
+        : folderHint;
+    }
     let edited = false;
     let request = 0, pending = false, saving = false, browsing = false, customPath = false;
     let readError = "", problem = "", showPaths = false;
@@ -515,7 +526,9 @@ function createSetup(api) {
         id: agent?.id, name: name.value.trim(), avatar: face, provider, projectId: project?.id,
         tools: get("tools").checked,
         environmentId: project?.environmentId ?? environmentId, path: project?.path ?? path.value.replaceAll("\\", "/").replace(/\/+$/, ""),
-        folders, originalFolders: originals, purpose: purpose.value.trim(), notes: notes.value,
+        folders, originalFolders: originals, excludedFolders: [...excluded].sort(),
+        originalExcludedFolders: agent?.excludedFolders ?? [],
+        purpose: purpose.value.trim(), notes: notes.value,
         original,
       };
     }
@@ -530,18 +543,19 @@ function createSetup(api) {
       const list = get("options");
       const query = get("search").value.trim().toLowerCase();
       const home = pathKey(data().path);
-      const added = new Set(folders.map((f) => pathKey(f.path)));
+      const added = new Set(selected().map((f) => pathKey(f.path)));
       const scroll = list.scrollTop;
-      options = mergeFolders(projects, folders).filter((item) => pathKey(item.path) !== home &&
+      options = mergeFolders([...automatic.values()], projects, folders).filter((item) => pathKey(item.path) !== home &&
         (item.name + " " + item.path).toLowerCase().includes(query));
       const names = new Set(), duplicates = new Set();
       for (const { name } of options) (names.has(name) ? duplicates : names).add(name);
       list.innerHTML = options.map(({ path, name }, i) => {
         const on = added.has(pathKey(path));
+        const auto = automatic.has(pathKey(path)) ? `<small class="mta-auto">${t("Auto", "自动")}</small>` : "";
         const detail = duplicates.has(name) ? `<span class="mta-location">${esc(path)}</span>` : "";
         return `<button type="button" data-mta-action="pick-${i}" role="checkbox" aria-checked="${on}" title="${esc(path)}"
           tabindex="${i === Math.min(focus, options.length - 1) ? 0 : -1}">
-          ${projectMark(name, path)}<span class="mta-choice">${esc(name)}</span>${detail}<span class="mta-check">${on ? icon("check") : ""}</span>
+          ${projectMark(name, path)}<span class="mta-choice">${esc(name)}</span>${detail}${auto}<span class="mta-check">${on ? icon("check") : ""}</span>
         </button>`;
       }).join("") || `<small>${t("No matching projects.", "没有匹配的项目。")}</small>`;
       list.scrollTop = scroll;
@@ -550,13 +564,14 @@ function createSetup(api) {
       const host = get("folders");
       const homeLabel = existing && !project ? t("Select a project", "选择项目") : d.path || t("Choose a folder", "选择文件夹");
       const scroll = host.scrollTop;
-      const entries = [{ name: folderName(homeLabel), path: homeLabel }, ...folders];
+      const entries = [{ name: folderName(homeLabel), path: homeLabel }, ...selected()];
       host.classList.toggle("mta-show-paths", showPaths);
       host.innerHTML = entries.map((item, i) => {
         const title = esc(showPaths ? item.path : item.name);
         if (!i) return `<span title="${esc(homeLabel)}">${icon("folder")}<span>${title}</span><small>${t("Home", "主文件夹")}</small></span>`;
         const visual = showPaths ? icon("folder") : projectMark(item.name, item.path);
-        return button("remove-" + (i - 1), visual + "<span>" + title + "</span>" + icon("x"), t("Remove ", "移除 ") + item.path);
+        const label = item.discovered ? t("Exclude from Memory: ", "从记忆中排除 ") : t("Remove ", "移除 ");
+        return button("remove-" + (i - 1), visual + "<span>" + title + "</span>" + icon("x"), label + item.path);
       }).join("");
       host.scrollTop = scroll;
     }
@@ -569,9 +584,10 @@ function createSetup(api) {
       const waiting = existing && !project;
       const disabled = pending || !!readError || waiting;
       const available = !disabled && !saving;
-      const count = folders.length + Number(agent ? agent.existing === true : !!project);
+      const linked = selected().length;
+      const count = linked + Number(agent ? agent.existing === true : !!project);
       get("preview").innerHTML = sidebarPreview(api, t, { ...d, count }, agent, chats);
-      get("count").textContent = String(folders.length);
+      get("count").textContent = String(linked);
       portraits.forEach((_, i) => pressed(action("face-" + i), face === i));
       providers.forEach((p) => pressed(action(p), provider === p));
       const notesOpen = !get("notes-box").hidden;
@@ -608,7 +624,7 @@ function createSetup(api) {
     // populate or authorize the wrong project after a selection change.
     async function chooseHome(reuse, next) {
       if (!pending && !readError && (!existing || project)) {
-        drafts.set(project?.id, { purpose: purpose.value, notes: notes.value, folders });
+        drafts.set(project?.id, { purpose: purpose.value, notes: notes.value, folders, excluded });
       }
       const ticket = ++request;
       project = next;
@@ -621,6 +637,8 @@ function createSetup(api) {
       const fallback = drafts.get(undefined);
       folders = draft?.folders ?? mergeFolders(originals, fallback?.folders || [])
         .filter((f) => !project || pathKey(f.path) !== pathKey(project.path));
+      excluded = draft?.excluded ?? new Set((agent?.excludedFolders ?? []).map(pathKey));
+      updateAutomatic(project);
       purpose.value = "";
       notes.value = "";
       confirm.checked = false;
@@ -657,10 +675,11 @@ function createSetup(api) {
       const value = trimPath(raw);
       if (!validPath(value)) throw new Error(t("Enter an absolute folder path.", "请输入文件夹的绝对路径。"));
       if (pathKey(value) === pathKey(data().path)) throw new Error(t("The home folder is already included.", "主文件夹已包含在内。"));
-      if (folders.some((f) => pathKey(f.path) === pathKey(value))) throw new Error(t("This folder is already linked.", "此文件夹已关联。"));
+      if (selected().some((f) => pathKey(f.path) === pathKey(value))) throw new Error(t("This folder is already linked.", "此文件夹已关联。"));
       const known = projects.find((p) => pathKey(p.path) === pathKey(value));
       edited = true;
-      folders = mergeFolders(folders, [known || { name: folderName(value), path: value }]);
+      if (automatic.has(pathKey(value))) excluded.delete(pathKey(value));
+      else folders = mergeFolders(folders, [known || { name: folderName(value), path: value }]);
       get("path").value = "";
       get("manual").hidden = true;
       action("other").setAttribute("aria-expanded", "false");
@@ -759,15 +778,20 @@ function createSetup(api) {
           break;
         case "pick":
         case "remove": {
-          const target = (actionName === "pick" ? options : folders)[Number(index)];
+          const target = (actionName === "pick" ? options : selected())[Number(index)];
           if (!target) return;
-          const kept = folders.filter((f) => pathKey(f.path) !== pathKey(target.path));
-          folders = kept.length === folders.length ? mergeFolders(kept, [target]) : kept;
+          const id = pathKey(target.path);
+          if (automatic.has(id)) {
+            if (!excluded.delete(id)) excluded.add(id);
+          } else {
+            const kept = folders.filter((f) => pathKey(f.path) !== id);
+            folders = kept.length === folders.length ? mergeFolders(kept, [target]) : kept;
+          }
           drawProjects(actionName === "pick" ? Number(index) : 0);
           preview();
           // Rebuilding the lists also removes the focused control. Keep the
           // keyboard in the same list, even after removing its last entry.
-          const entries = actionName === "pick" ? options : folders;
+          const entries = actionName === "pick" ? options : selected();
           const next = action(actionName + "-" + Math.min(Number(index), entries.length - 1));
           (next || (actionName === "pick" ? get("search") : action("paths"))).focus({ preventScroll: true });
           return;
@@ -823,16 +847,34 @@ function createSetup(api) {
         invoke("save");
       }
     });
+    // A repository may appear while settings are open. Keep any unsaved
+    // choices and the focused path. Only discoveries may change silently.
+    refresh = () => {
+      if (!modal.open || saving || !project || api.environmentId !== environmentId) return;
+      const latest = api.projects().find(p => p.id === project.id && p.path === project.path);
+      if (!latest || JSON.stringify(latest.folders) === JSON.stringify(project.folders)) return;
+      const [kind, i] = (document.activeElement?.dataset.mtaAction ?? "").split("-");
+      const entries = () => kind === "pick" ? options : kind === "remove" ? selected() : [];
+      const focused = entries()[Number(i)];
+      project.folders = latest.folders;
+      updateAutomatic(latest);
+      drawProjects();
+      preview();
+      if (focused) {
+        const index = entries().findIndex(f => pathKey(f.path) === pathKey(focused.path));
+        (action(kind + "-" + index) || get("search")).focus({ preventScroll: true });
+      }
+    };
     modal.addEventListener("close", () => {
       request++;
       modal.remove();
-      if (active === modal) active = null;
+      if (active === modal) active = refresh = null;
     });
     void chooseHome(!!agent, agent && projectFor(agent.projectId));
     modal.showModal();
     name.focus();
   }
-  return { open, avatar, projectMark };
+  return { open, avatar, projectMark, refresh: () => refresh?.() };
 }
 
 module.exports = {
