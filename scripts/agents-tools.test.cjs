@@ -483,6 +483,13 @@ test("retries do not duplicate decisions, agent scope lists other chats read-onl
 test("the protocol exposes exactly three tools, cannot accept, schedule, pass paths or select an account", () => {
   assert.deepEqual(tools.map(t => t.name), ["task_list","task_update","memory_lookup"]);
   assert(instructions.length <= 400);
+  assert.match(instructions, /before work or delegation.*memory_lookup per project unless checked/i);
+  assert.match(instructions, /'agent' for shared preferences/i);
+  assert.match(instructions, /subagents.*path.*key notes.*read and follow.*CLAUDE\.md and AGENTS\.md/i);
+  const memory = tools.find(tool => tool.name === "memory_lookup");
+  assert.equal(memory.annotations.readOnlyHint, true);
+  assert.match(memory.description, /linked folder.*preferences and facts.*'agent'.*shared preferences/);
+  assert.match(memory.description, /explicit request.*generated indexes.*subagent reports/i);
   const update = tools.find(tool => tool.name === "task_update");
   assert.deepEqual(update.inputSchema.properties.state.enum, ["active", "decision", "deliver"]);
   assert.doesNotMatch(instructions + update.description, /\breview\b/);
@@ -525,6 +532,17 @@ test("stdio exposes no instructions or tools to an unrelated client and handles 
     if (ok) assert.deepEqual(JSON.parse(result.content[0].text).tasks, []);
   }
 });
+
+function startClient(d) {
+  const input = new PassThrough(), output = new PassThrough();
+  serve(d.options, input, output);
+  async function request(method, params) {
+    const result = new Promise(resolve => output.once("data", chunk => resolve(JSON.parse(chunk.toString()).result)));
+    input.write(JSON.stringify({ id: method, method, params }) + "\n");
+    return result;
+  }
+  return { input, request };
+}
 
 function memory(d, args) { return lookup(d.session, d.session.current(), args); }
 function index(source, titles) {
@@ -599,8 +617,16 @@ test("Claude resolves a linked worktree and reads only the requested note from t
   const body = "---\nname: Approval\ndescription: Wait for confirmation\n---\nDo not publish without approval.";
   put(path.join(dir, "release.md"), body);
   put(path.join(dir, "MEMORY.md"), "[topic](release.md)\n[private](../../private.md)");
-  const [entry] = (await memory(d, { source: "Peer" })).entries;
+  const target = await memory(d, { source: "Peer" });
+  const [entry] = target.entries;
   assert(entry && !entry.text);
+  assert.equal(target.projectRoot, main);
+  assert.equal(target.workFolder, d.peer);
+  assert.equal(target.memoryDir, dir);
+  assert.match(target.guidance, /workFolder.*delegation.*native Claude.*memoryDir.*Verify/);
+  const miss = await memory(d, { source: "Peer", query: "unrelated" });
+  assert.deepEqual(miss.entries, []);
+  assert.match(miss.guidance, /Read MEMORY\.md first.*preserving existing links/);
   const [detail] = (await memory(d, { source: "Peer", id: entry.id })).entries;
   assert.match(detail.text, /Do not publish/);
   assert.equal((await memory(d, { source: "agent" })).entries.length, 0);
@@ -611,6 +637,62 @@ test("Claude resolves a linked worktree and reads only the requested note from t
   await assert.rejects(memory(d, { source: "Peer" }), /off/);
   put(path.join(admin, "gitdir"), path.join(d.base, ".git"));
   assert.throws(() => folderRoot(d.peer), /off/);
+});
+
+test("Claude discovers the correct native scope even before the first note, without writing it", async t => {
+  const d = demo(t, "claude");
+  const args = { source: "Peer" };
+  d.call(null, args, 1, "root", "memory_lookup");
+  const { input, request } = startClient(d);
+  try {
+    const init = await request("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "claude-code" } });
+    assert.equal(init.instructions, instructions);
+    assert(!init.instructions.includes(d.peer));
+    const result = await request("tools/call", { name: "memory_lookup", arguments: args });
+    assert(!result.isError);
+    const answer = JSON.parse(result.content[0].text);
+    assert.deepEqual(answer.entries, []);
+    assert.equal(answer.memoryDir, path.join(d.native, "projects", d.peer.replace(/[^a-z0-9]/gi, "-"), "memory"));
+    assert.equal(fs.existsSync(answer.memoryDir), false);
+    assert.match(answer.guidance, /Check for MEMORY\.md/);
+    const agent = await memory(d, { source: "agent" });
+    assert.equal(agent.memoryDir, path.join(d.native, "projects", d.base.replace(/[^a-z0-9]/gi, "-"), "memory"));
+    assert.notEqual(agent.memoryDir, answer.memoryDir);
+  } finally {
+    input.end();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+});
+
+test("Claude never suggests a native target through a redirected parent or incomplete data", async t => {
+  const d = demo(t, "claude");
+  const projects = path.join(d.native, "projects");
+  fs.symlinkSync(d.base, projects, "junction");
+  const redirected = await memory(d, { source: "Peer" });
+  assert(redirected.warning);
+  assert.equal(redirected.memoryDir, undefined);
+  assert.match(redirected.guidance, /unavailable/i);
+  fs.unlinkSync(projects);
+  const dir = path.join(projects, d.peer.replace(/[^a-z0-9]/gi, "-"), "memory");
+  put(path.join(dir, "bad.md"), "x".repeat(4 * 1024 * 1024 + 1));
+  const partial = await memory(d, { source: "Peer" });
+  assert(partial.warning);
+  assert.equal(partial.memoryDir, undefined);
+});
+
+test("targeted Claude lookup covers large linked projects and rejects redirected indexes", async t => {
+  const d = demo(t, "claude");
+  const dir = (await memory(d, { source: "Peer" })).memoryDir;
+  for (let i = 0; i < 134; i++) put(path.join(dir, i + ".md"), "Memory " + i);
+  put(path.join(dir, "zz.md"), "Special release check");
+  const hit = await memory(d, { source: "Peer", query: "Special" });
+  assert.equal(hit.entries[0].summary, "Special release check");
+  assert.equal(hit.memoryDir, dir);
+  assert.equal(hit.warning, undefined);
+  fs.symlinkSync(d.base, path.join(dir, "MEMORY.md"), "junction");
+  const invalid = await memory(d, { source: "Peer" });
+  assert(invalid.warning);
+  assert.equal(invalid.memoryDir, undefined);
 });
 
 test("native directory links cannot redirect a read or a task write", async t => {
@@ -681,18 +763,15 @@ test("the MCP result returns scoped summaries and a changed login invalidates th
   const d = demo(t);
   put(path.join(d.native, "memories", "MEMORY.md"), index(d.base, ["Keep private"]) + index(d.peer, ["Office"]));
   d.call(null, { source: "Peer" }, 1, "root", "memory_lookup");
-  const input = new PassThrough(), output = new PassThrough();
-  serve(d.options, input, output);
-  async function request(method, params) {
-    const result = new Promise(resolve => output.once("data", chunk => resolve(JSON.parse(chunk.toString()).result)));
-    input.write(JSON.stringify({ id: method, method, params }) + "\n");
-    return result;
-  }
+  const { input, request } = startClient(d);
   await request("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "codex-mcp-client" } });
   const call = { name: "memory_lookup", arguments: { source: "Peer" } };
   const result = await request("tools/call", call);
   const answer = JSON.parse(result.content[0].text);
   assert.equal(answer.entries[0].summary, "Office");
+  assert.equal(answer.projectRoot, d.peer);
+  assert.equal(answer.memoryDir, undefined);
+  assert.match(answer.guidance, /native Codex.*cwd.*projectRoot.*pending/i);
   assert(!result.content[0].text.includes("Keep private"));
   put(d.registration, { ...d.grant, account: "changed" });
   const denied = await request("tools/call", call);

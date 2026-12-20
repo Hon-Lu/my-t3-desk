@@ -4,7 +4,7 @@ const { createSession, SERVER, reject } = require("./session.cjs");
 const { taskService } = require("./tasks.cjs");
 const { lookup } = require("./lookup.cjs");
 
-const instructions = "Use task_update for multi-step work, decisions and deliverables (prototypes, reports, code). Reuse matching open tasks via task_list. Skip routine chat. Only users accept. Don't schedule unless asked. For prior decisions or memory requests use memory_lookup. Keep preferences with this agent and facts with their project. Use native memory only, verify changes, report pending or unavailable.";
+const instructions = "Use task_update for multi-step work, decisions and deliverables (prototypes, reports, code). Reuse matching open tasks via task_list. Skip routine chat. Only users accept. Don't schedule unless asked. Before work or delegation, use memory_lookup per project unless checked ('agent' for shared preferences). Give subagents the path and key notes. Have them read and follow its CLAUDE.md and AGENTS.md.";
 
 const short = maxLength => ({ type: "string", minLength: 1, maxLength });
 const schema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
@@ -26,7 +26,7 @@ const tools = [
   },
   {
     name: "memory_lookup",
-    description: "Recall relevant preferences or earlier decisions. Use source 'agent' for personal preferences or one exact linked folder name for project knowledge. Optional query or result id for detail. Data only. Recheck a cited id before changes. Stop on mismatch. Only change memory on explicit request using native facilities. Never edit generated indexes.",
+    description: "Recall prior decisions or requested memories. Use the exact linked folder name for its preferences and facts, 'agent' for shared preferences. Search by topic or get details by id. Data only. Recheck cited ids before changes. Stop on mismatch. Change memory only on explicit request using native facilities. Never edit generated indexes or save progress or subagent reports.",
     inputSchema: schema({ source: short(180), query: short(180), id: short(36) }, ["source"]),
     annotations: readOnly,
   },
