@@ -1,8 +1,9 @@
-const { createHash } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 
+const { closeScript } = require("./close-confirmation.cjs");
 const { prepareComposerUsage } = require("./composer-usage.cjs");
 const { prepareAgents } = require("./agents.cjs");
 const { prepareRuntime } = require("./agents-tools.cjs");
@@ -53,6 +54,8 @@ const patches = new Map(
   [preparePreview(source, css), prepareComposerUsage(source), ...agents.patches].map(({ name, js }) => [name, js]),
 );
 
+const close = closeScript(patches);
+
 // Electron supports reading individual ASAR files but not recursive fs.cpSync.
 runtime?.install();
 fs.mkdirSync(output, { recursive: true });
@@ -77,7 +80,9 @@ for (const [name, js] of patches) {
   imports[url] = url + "?my-t3=" + version;
 }
 const map = '<script type="importmap">' + JSON.stringify({ imports }) + "</script>";
+const build = randomUUID();
+const guard = '<script data-desk-build="' + build + '">' + close + '</script>';
 const page = html.replace("<head>", "<head>" + newline + "    " + map)
-  .replace("</head>", "  " + link + newline + "  </head>");
+  .replace("</head>", () => "  " + link + newline + "    " + guard + newline + "  </head>");
 fs.writeFileSync(path.join(output, "index.html"), page);
 console.log("Custom frontend:", output);
