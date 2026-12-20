@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createPinPolicy, patchStore, patchTabs } = require("./agents-surfaces.cjs");
-const { createSurfaceState, createSurfaces, pinLayout } = require("../src/agents/surfaces.cjs");
+const { createSurfaceState, createSurfaces, pinLayout, observePinLayout } = require("../src/agents/surfaces.cjs");
 
 const file = { id: "files", kind: "files" };
 const opened = { isOpen: true, surfaces: [file], activeSurfaceId: "files" };
@@ -42,6 +42,70 @@ test("layout reserves space for the native strip, window controls and document r
   assert.equal(pinLayout(320 - 140 - 20, 0, false), "icons");
   assert.equal(pinLayout(320 - 140 - 20, 1, true), "stack");
   assert.equal(pinLayout(540 - 120, 4, false), "labels");
+});
+
+test("fit the native tabs and plus before keeping labels or icons on the first row", () => {
+  const layout = (room, tabs, reader = false) => pinLayout(room, 1, reader,
+    mode => (mode === "labels" ? 160 : 56) + (reader ? 50 : 0) + 4 + tabs <= room);
+  assert.equal(layout(324, 160), "labels");
+  assert.equal(layout(323, 160), "icons");
+  assert.equal(layout(220, 160), "icons");
+  assert.equal(layout(219, 160), "stack");
+  assert.equal(layout(250, 160, true), "stack");
+  assert.equal(layout(550, 700), "stack");
+});
+
+test("the native row reflows on a rename or resize without measuring its own scroll arrows", () => {
+  const observed = new Set();
+  let resize, frame, inset;
+  const view = {
+    getComputedStyle: node => node.style,
+    ResizeObserver: class {
+      constructor(fn) { resize = fn; }
+      observe(node) { observed.add(node); }
+      disconnect() { observed.clear(); }
+    },
+    requestAnimationFrame(fn) { assert(!frame); frame = fn; return 1; },
+    cancelAnimationFrame() { frame = null; },
+  };
+  const tick = () => { resize(); resize(); frame(); frame = null; };
+  const tabs = { width: 105, getBoundingClientRect() { return this; } };
+  const strip = {
+    querySelector: () => ({ firstElementChild: tabs }),
+    style: {
+      setProperty(key, value) { inset = value; },
+      removeProperty() { inset = null; },
+    },
+  };
+  const buttons = { style: { marginLeft: "0px", marginRight: "1px" }, getBoundingClientRect: () => ({ width: 95 }) };
+  const bar = { clientWidth: 420, style: { paddingLeft: "8px", paddingRight: "150px", columnGap: "4px" } };
+  const row = {
+    ownerDocument: { defaultView: view, documentElement: { style: { fontSize: "16px" } } },
+    parentElement: bar, nextElementSibling: strip, dataset: {},
+    getBoundingClientRect() { return { width: this.dataset.layout === "labels" ? 160 : 56 }; },
+  };
+  bar.children = [row, strip, buttons, { style: { position: "fixed" } }, { style: { display: "none" } }];
+  const stop = observePinLayout(row, 1, false);
+  assert(observed.has(tabs));
+  assert.equal(row.dataset.layout, "stack");
+  assert.equal(inset, "150px");
+  strip.clientWidth = 400;
+  tick();
+  assert.equal(row.dataset.layout, "stack");
+  bar.clientWidth = 423;
+  tick();
+  assert.equal(row.dataset.layout, "icons");
+  tabs.width = 134;
+  tick();
+  assert.equal(row.dataset.layout, "stack");
+  bar.clientWidth = 600;
+  tick();
+  assert.equal(row.dataset.layout, "labels");
+  resize();
+  stop();
+  assert.equal(observed.size, 0);
+  assert.equal(frame, null);
+  assert.equal(inset, null);
 });
 
 function setup() {

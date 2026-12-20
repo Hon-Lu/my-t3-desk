@@ -379,19 +379,36 @@
   font-size: 0.5625rem;
   font-weight: 600;
 }
-/* Only wrap when the native titlebar or sheet controls would crowd out
-   the tab scroller. The native drag region and window controls stay put. */
+/* Keep the native max-content row at its natural width, including the add
+   button. Filling the viewport would make the measurement depend on wrapping. */
+.mta-pins + div [data-right-panel-tab-list] [data-slot="scroll-area-viewport"] > :first-child {
+  min-width: 0;
+}
+/* While the resize is being measured, never flash arrows beside the pins. */
+.mta-pins:not([data-layout="stack"]) + div > [data-right-panel-tab-list] + [role="group"] {
+  display: none;
+}
+/* The native drag region and window controls stay put when tabs move down. */
 [data-right-panel-tabbar]:has(> .mta-pins[data-layout="stack"]) {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   grid-template-rows: var(--workspace-topbar-height) 1.875rem;
   height: auto;
   row-gap: 0;
   padding-bottom: 0.25rem;
 }
+/* At the minimum panel width the optional document reader can run into the
+   window buttons. Keep its close action even when the file icon cannot fit. */
+.mta-pins[data-layout="stack"] { container: mta-pins / inline-size; }
+.mta-pins[data-layout="stack"] .mta-pin { flex-shrink: 1; }
+@container mta-pins (width < 5.75rem) {
+  .mta-reader-tab { padding: 0; }
+  .mta-reader-tab > .mta-i { display: none; }
+}
 .mta-pins[data-layout="stack"] + div {
   grid-column: 1 / -1;
   grid-row: 2;
+  margin-right: min(0px, calc(0.75rem - var(--mta-inset, 0.75rem)));
 }
 .mta-host {
   display: flex;
