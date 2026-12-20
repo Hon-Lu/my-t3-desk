@@ -759,9 +759,10 @@
     .mta-p-task-tab .mta-p-dot { position: static; }
   }
 
-  .mta-p-actions { flex-wrap: wrap; justify-content: flex-end; }
-  .mta-p-actions > .mta-p-link { margin: 0; }
-  .mta-p-actions > .mta-p-note { flex: 1 0 100%; color: var(--p-mid); }
+  .mta-p-actions { width: 100%; flex-wrap: wrap; justify-content: flex-end; }
+  .mta-p-actions .mta-p-link { margin: 0; }
+  .mta-p-actions > .mta-p-note { flex: 1 1 220px; min-width: 0; color: var(--p-mid); }
+  .mta-p-accept-buttons { flex-wrap: wrap; justify-content: flex-end; margin-inline-start: auto; }
   .mta-p-task .mta-p-excerpt { font-weight: 400; }
   .mta-p-form:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
   .mta-p-form label { font-size: 13px; font-weight: 500; min-width: 0; }

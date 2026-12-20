@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { taskPhase, continuation } = require("../src/agents/workflow.cjs");
+const { taskPhase, taskAcceptance, continuation } = require("../src/agents/workflow.cjs");
 const { createTaskActivity } = require("../src/agents/activity.cjs");
 const { createPanelModel } = require("../src/agents/panels.cjs");
 const { revision, taskEvent, replayTasks, validTask } = require("../src/agents/journal.cjs");
@@ -170,6 +170,76 @@ test("a completed task without a recoverable reply can close without inventing v
   assert.deepEqual(replayTasks([accepted], [started]).items, [closed]);
   assert.deepEqual(replayTasks([{ ...accepted, by: "agent" }], [started]).items, [started]);
   assert(!validTask({ ...closed, versions: task.versions }));
+});
+
+test("a stopped card can close without another turn, even with a final message and other open cards", () => {
+  for (const status of ["interrupted", "cancelled", "failed"]) {
+    const d = desktop();
+    const card = { ...task, id: "stopped", state: "active", runId: run.id, runs: [{ id: run.id, at: 21 }], versions: [] };
+    d.set([card, task]);
+    d.turn(status);
+    assert.equal(d.model.phase(card), "ask");
+    const key = d.model.confirmation(card);
+    assert(key);
+    assert.equal(d.model.acceptTarget(card), undefined);
+    const closed = d.model.change(d.ctx, card, "accept", key);
+    assert.equal(closed.state, "done");
+    assert.deepEqual(closed.versions, []);
+    assert.deepEqual(closed.runs, card.runs);
+    assert(validTask(closed));
+    assert.deepEqual(d.cards(), [closed, task]);
+    assert.deepEqual(replayTasks([taskEvent("close", card, closed)], [card]).items, [closed]);
+  }
+});
+
+test("a stopped follow-up keeps the last delivery and requires a new confirmation after any restart", () => {
+  const d = desktop();
+  d.turn("interrupted");
+  const key = d.model.confirmation(task);
+  assert(key);
+  for (const status of ["running", "completed", "failed"]) {
+    d.turn(status, [], { messages: [user] });
+    assert.throws(() => d.model.change(d.ctx, task, "accept", key), /latest/);
+  }
+  assert.deepEqual(d.cards(), [task]);
+  const closed = d.model.change(d.ctx, task, "accept", d.model.confirmation(task));
+  assert.deepEqual(closed.versions, [{ ...task.versions[0], acceptedAt: closed.closedAt }]);
+  assert.equal(d.model.confirmation(closed), undefined);
+});
+
+test("manual closure is blocked by live work and approvals, including workers of a stopped parent", () => {
+  const card = { ...task, state: "active", versions: [] };
+  const family = { scope: "run", rows: [], turn: { status: "interrupted" } };
+  for (const status of ["preparing", "queued", "starting", "running", "waiting", "pending", "approval", "user_input"]) {
+    assert.equal(taskAcceptance(card, { ...family, turn: { status } }), undefined);
+    assert.equal(taskAcceptance(card, { ...family, rows: [{ status }] }), undefined);
+    assert.equal(taskAcceptance(card, { ...family, turn: undefined, rows: [{ status }] }), undefined);
+  }
+  assert.equal(taskAcceptance(card, { ...family, turn: { ...family.turn, pending: true } }), undefined);
+  assert.equal(taskAcceptance(card, { ...family, pending: true }), undefined);
+  assert(taskAcceptance(card, { ...family, rows: [{ status: "approval", resolved: true }] }));
+  assert(taskAcceptance(card, { ...family, scope: "chat", rows: [{ status: "running" }] }));
+  assert.equal(taskAcceptance({ ...card, state: "ask" }), undefined);
+});
+
+test("an old run outside the loaded history can close from idle details but not during loading or a new run", () => {
+  const d = desktop();
+  const card = { ...task, state: "active", versions: [], runs: [{ id: "before", at: 9 }] };
+  d.set([card, { ...task, id: "other", runId: undefined, runs: [] }]);
+  d.turn("completed");
+  assert.equal(d.model.phase(card), "active");
+  const key = d.model.confirmation(card);
+  assert(key);
+  assert.equal(taskAcceptance(card, { pending: true }), undefined);
+  d.chat.pending = true;
+  assert.equal(d.model.confirmation(card), undefined);
+  d.chat.pending = false;
+  d.turn("running");
+  assert.throws(() => d.model.change(d.ctx, card, "accept", key), /latest/);
+  d.turn("completed");
+  const done = d.model.change(d.ctx, card, "accept", d.model.confirmation(card));
+  assert.deepEqual(done.versions, []);
+  assert.deepEqual(done.runs, card.runs);
 });
 
 test("stale confirmation cannot close an edited answer, newly running turn or superseded delivery", () => {

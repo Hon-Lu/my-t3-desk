@@ -3,16 +3,21 @@
 // Persist intent and receipts, derive the inbox from live evidence. Reading a
 // tab, changing language or losing a subscription never edits a task.
 const working = new Set(["preparing", "queued", "starting", "running", "waiting", "pending"]);
-const blocked = new Set(["approval", "user_input", "failed", "interrupted", "cancelled"]);
+const input = new Set(["approval", "user_input"]);
+const stopped = new Set(["failed", "interrupted", "cancelled"]);
+
+function workersFor(family) {
+  return family?.scope === "run" ? family.rows.filter(r => !r.resolved && !r.missing && !r.group) : [];
+}
 
 function taskPhase(task, family) {
   if (task.state === "done") return "done";
   const turn = family?.turn || family?.main;
-  const workers = family?.scope === "run" ? family.rows.filter(r => !r.resolved && !r.missing && !r.group) : [];
+  const workers = workersFor(family);
   // Child failures belong in the timeline. The main agent can recover from
   // them without user input. Only an outstanding request interrupts work.
-  if (turn?.pending || blocked.has(turn?.status) ||
-      workers.some(r => r.status === "approval" || r.status === "user_input")) return "ask";
+  if (turn?.pending || input.has(turn?.status) || stopped.has(turn?.status) ||
+      workers.some(r => input.has(r.status))) return "ask";
   if (task.state === "ask" && !turn?.followup) return "ask";
   if (working.has(turn?.status) || workers.some(r => working.has(r.status))) return "active";
   if (task.manualLink) return "ask";
@@ -21,6 +26,21 @@ function taskPhase(task, family) {
   if (turn?.status === "completed" || family?.unlinked || task.versions?.length ||
       task.state === "check" || task.deferredRun) return "replied";
   return "active";
+}
+
+// A stopped run still needs attention in Inbox. Closing the card is a user
+// decision and must never resolve an approval or interrupt a running worker.
+function taskAcceptance(task, family, chat) {
+  const phase = taskPhase(task, family);
+  if (phase === "replied") return "replied";
+  const turn = family?.turn || family?.main;
+  if (phase === "done" || family?.pending || turn?.pending ||
+      workersFor(family).some(r => working.has(r.status) || input.has(r.status))) return;
+  if (stopped.has(turn?.status)) return turn.status;
+  // The original run may have fallen out of the transcript or the chat
+  // may be gone. Allow manual closure from details once the chat is idle.
+  if (!turn && phase === "active" && !chat?.running && !chat?.pending &&
+      !working.has(chat?.latestRun?.status)) return "inactive";
 }
 
 // A new human turn may continue one open task without any tool call.
@@ -42,4 +62,4 @@ function continuation(cards, run, message, at) {
   return targets[0].id;
 }
 
-module.exports = { taskPhase, continuation };
+module.exports = { taskPhase, taskAcceptance, continuation };

@@ -2,7 +2,7 @@
 // memory contents and T3 owns messages, drafts, folder permissions and files.
 function createPanelModel(api) {
   const rules = api.taskRules || require("./journal.cjs");
-  const { taskPhase } = rules.taskPhase ? rules : require("./workflow.cjs");
+  const { taskPhase, taskAcceptance } = rules.taskPhase ? rules : require("./workflow.cjs");
   const t = (en, cn) => api.locale?.() === "zh" ? cn : en;
   function timestamp(value) {
     const time = value?.epochMilliseconds ?? value;
@@ -327,19 +327,22 @@ function createPanelModel(api) {
   // Only a verified, unlinked reply can become a first delivery. Existing
   // receipts stay on the card even if the original chat is no longer available.
   function acceptTarget(task, family = api.taskActivity?.read(task)) {
-    const message = family?.turn?.reply;
+    const message = family?.turn?.status === "completed" && family.turn.reply;
     if (task.state !== "done" && !task.manualLink && eligible(task, message)) return message;
   }
 
   function confirmation(task) {
     const family = api.taskActivity?.read(task);
-    if (taskPhase(task, family) !== "replied") return;
+    const chat = !family?.turn && !family?.main && task.state === "active" && !task.versions.length
+      ? api.current().threads?.find(t => t.id === task.threadId) : undefined;
+    const mode = taskAcceptance(task, family, chat);
+    if (!mode) return;
     const version = task.versions.at(-1);
     const target = acceptTarget(task, family);
     // Loading a saved excerpt cannot invalidate the user's choice. A different
     // card revision, turn or unlinked answer must be confirmed again.
     return JSON.stringify([task.id, task.updatedAt, version?.id, version?.rev,
-      family?.turn?.id ?? task.runId, target?.id, target?.runId, target && revision(target.text)]);
+      mode, family?.turn?.id ?? family?.main?.id ?? task.runId, target?.id, target?.runId, target && revision(target.text)]);
   }
 
   // Check the version that was actually displayed, including when another
@@ -395,6 +398,7 @@ function createPanelModel(api) {
     } else if (action === "accept") {
       if (message) task.versions.push(versionOf(message));
       delete task.deferredRun;
+      delete task.manualLink;
       task.state = "done";
     } else if (action === "active" && task.state === "ask") {
       task.state = "active";
@@ -2412,6 +2416,7 @@ function createPanels(api) {
       const label = span("mta-p-clip", title);
       const closed = stage === "done";
       const canFollow = !closed && hasChat(task);
+      const canAccept = stage === "replied" || (stage === "ask" && !!model.confirmation(task));
       const chat = !canFollow ? label : button(t("Open original chat", "打开原对话") + " · " + title,
         () => leave(() => api.openThread(task.threadId)), "mta-p-card-chat", label, icon("diagonal"));
       const meta = span("mta-p-row mta-p-meta", chat);
@@ -2427,7 +2432,7 @@ function createPanels(api) {
         !r.missing && !r.resolved && (r.status === "approval" || r.status === "user_input"));
       const detail = stage === "ask" && turn?.pending ? t("Input or approval needed in chat", "请在对话中回答或批准请求") :
         request ? [request.title, agentStates()[request.status][1]].filter(Boolean).join(" · ") :
-        stage === "ask" && task.state === "ask" ? task.note :
+        stage === "ask" && (task.state === "ask" || canAccept) ? task.note :
         stage === "ask" && main ? t("Check the original chat", "请查看原对话") :
         stage === "active" && turn?.activityAt ? t("Last activity ", "最近活动 ") + relative(turn.activityAt) :
         stage === "active" ? task.note : (turn?.reply?.text || model.reply(task)?.text || task.note);
@@ -2443,7 +2448,7 @@ function createPanels(api) {
       const body = closed ? open : div("mta-p-task-body mta-p-grow", open, meta);
       const line = div("mta-p-row mta-p-record mta-p-task", body, canFollow &&
         tool(t("Follow up in original chat", "在原对话中追问"), "at", () => follow(task)));
-      if (stage === "replied") {
+      if (canAccept) {
         line.append(tool(t("Accept task…", "验收任务…"), "check",
           () => setSelected(task.id, model.confirmation(task)), "mta-p-accept"));
       }
@@ -2600,7 +2605,8 @@ function createPanels(api) {
       const selectedVersion = folds.get(versionGroup(task));
       const family = activity?.read(task, { history: true });
       const stage = model.phase(task);
-      const current = stage !== "done" && family?.turn?.reply;
+      const target = model.confirmation(task);
+      const current = stage !== "done" && family?.turn?.status === "completed" && family.turn.reply;
       // An unlinked current reply also occupies one of the ten reply slots.
       const v = task.versions.length;
       const historyEnd = v - (current ? 0 : 1);
@@ -2721,7 +2727,9 @@ function createPanels(api) {
         body.append(node("section", "mta-p-task-reply", head, answer || missing));
       } else if (answer) body.append(answer);
       else if (missing) body.append(missing);
-      else if (stage !== "done" && stage !== "replied") body.append(note(t("Waiting for a linked reply.", "等待关联回复。")));
+      else if (stage === "active" && target) body.append(note(t(
+        "Run status unavailable. You can still accept this task.", "无法读取运行状态，仍可手动验收此任务。")));
+      else if (stage !== "done" && !target) body.append(note(t("Waiting for a linked reply.", "等待关联回复。")));
       if (historyEnd > 0) {
         const list = region(previous, div("mta-p-history"));
         const label = t("Previous versions", "历史版本");
@@ -2757,28 +2765,30 @@ function createPanels(api) {
       body.append(originalChat(task));
       if (stage === "done") return body;
       footer.append(region("accept", actions));
-      const target = stage === "replied" && model.confirmation(task);
       if (!target || target !== confirming) confirming = null;
       if (confirming) {
-        const saved = !current ? "" : v ?
+        let saved = "";
+        if (current) saved = v ?
           t("Keep v" + v + " as the last delivery. The latest reply stays in chat. ",
             "最后一次交付保留为 v" + v + "，最新回复保留在原对话中。") :
           t("Save this reply as the first delivery. ", "将此回复保存为首次交付。");
-        const warning = note(saved + t("Close this task permanently? Further work needs a new task.",
-          "确认验收并结案？结案后无法重新打开，后续工作请新建任务。"));
+        else if (!v) saved = t("Close without a delivery? ", "未关联交付，仍要结案吗？");
+        else if (stage !== "replied") saved = t("Keep v" + v + " as the last delivery. ", "保留上次交付 v" + v + "。");
+        const warning = note(saved + t("This task can’t be reopened.", "结案后无法重新打开。"));
         warning.setAttribute("role", "alert");
-        actions.append(warning, link(t("Cancel", "取消"), event => {
+        const cancel = link(t("Cancel", "取消"), event => {
           confirming = null;
           transition(event, ["accept"], () => paint());
-        }),
-          action(t("Accept and close", "验收并结案"), "check", true, () => save(task, "accept", target)));
+        });
+        actions.append(warning, div("mta-p-row mta-p-accept-buttons", cancel,
+          action(t("Accept and close", "验收并结案"), "check", true, () => save(task, "accept", target))));
         return body;
       }
       if (stage === "ask" && task.state === "ask" && !family?.turn?.pending && !task.manualLink)
         actions.append(link(t("Dismiss request", "移除提醒"), () => save(task, "active")));
       if (hasChat(task)) {
         if (stage === "ask" && (family?.turn?.pending || task.state !== "ask"))
-          actions.append(action(t("Open original chat", "打开原对话"), "message", true, () => leave(() => api.openThread(task.threadId))));
+          actions.append(action(t("Open original chat", "打开原对话"), "message", !target, () => leave(() => api.openThread(task.threadId))));
         else actions.append(action(stage === "ask" ? t("Answer in chat", "在对话中回答") :
           t("Follow up in chat", "在对话中追问"), "at", false, () => follow(task)));
       }

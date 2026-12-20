@@ -1099,6 +1099,59 @@ for (const via of ["checkmark", "details"]) {
   });
 }
 
+test("stopped tasks offer the checkmark and a reversible confirmation without visiting the chat", t => {
+  const turn = { id: "paused", status: "interrupted" };
+  const family = { scope: "run", rows: [], main: turn, turn };
+  const activity = { sync() {}, version: 1, read: () => family };
+  const { ctx, model, api, host, show } = dock(t, activity);
+  const card = model.change(ctx, input, "create");
+  api.openThread = api.reference = () => assert.fail("must stay on this chat");
+  show("tasks");
+  assert.match(host.textContent, /Needs you.*Interrupted/);
+  assert.doesNotMatch(host.textContent, /Check the original chat/);
+  host.find("mta-p-accept").click();
+  const actions = host.find("mta-p-actions");
+  assert.match(actions.textContent, /without a delivery.*can’t be reopened/);
+  assert.equal(actions.find("mta-p-note").role, "alert");
+  assert.equal(actions.find("Cancel").parentNode, actions.find("Accept and close").parentNode);
+  assert.doesNotMatch(host.textContent, /Waiting for a linked reply|v0/);
+  host.find("Cancel").click();
+  assert.deepEqual(model.tasks(ctx), [card]);
+  host.find("Accept task…").click();
+  turn.status = "running";
+  activity.version++;
+  show("tasks");
+  assert(!host.find("Accept and close") && !host.find("Accept task…"));
+  turn.status = "failed";
+  activity.version++;
+  show("tasks");
+  assert(!host.find("Accept and close"));
+  host.find("Accept task…").click();
+  host.find("Accept and close").click();
+  assert.equal(model.tasks(ctx)[0].state, "done");
+  assert.deepEqual(model.tasks(ctx)[0].versions, []);
+  host.find("Accepted").click();
+  host.find(card.title).click();
+  assert(!host.find("Accept task…"));
+});
+
+test("a missing chat with no deliveries can be closed explicitly from Working details", t => {
+  const { ctx, model, host, show } = dock(t);
+  const card = model.change(ctx, input, "create");
+  ctx.thread = { ...ctx.thread, id: "other" };
+  ctx.threads = [ctx.thread];
+  show("tasks");
+  host.find("Working").click();
+  assert(!host.find("mta-p-accept"));
+  host.find(card.title).click();
+  assert(!host.find("Open original chat"));
+  assert.match(host.textContent, /Run status unavailable.*still accept/);
+  host.find("Accept task…").click();
+  host.find("Accept and close").click();
+  assert.equal(model.tasks(ctx)[0].state, "done");
+  assert.deepEqual(model.tasks(ctx)[0].versions, []);
+});
+
 test("the archive stays above Track outside the scrolling list and only on Accepted", async t => {
   const { ctx, api, model, host, messages, show } = dock(t);
   messages.push(first, second);
