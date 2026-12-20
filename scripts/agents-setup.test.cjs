@@ -119,6 +119,17 @@ test("all six pixel portraits are local, unique and resilient to unknown avatar 
   for (const invalid of [99, -1, "constructor", null]) assert.equal(avatar(invalid), images[0]);
 });
 
+test("new and existing agents need no tools checkbox, while file edits still require consent", () => {
+  for (const locale of ["en", "zh"]) {
+    for (const edit of [false, true]) {
+      const html = setupTemplate(edit, [], setupLanguage(locale));
+      assert.doesNotMatch(html, /mta-tools|track tasks and look up native memory|跟踪任务和查阅原生记忆/);
+      assert.match(html, /type="checkbox" id="mta-confirm"/);
+      assert.match(html, /id="mta-options"/);
+    }
+  }
+});
+
 test("setup dialog localizes controls, previews and accessible names without translating projects", () => {
   const projects = [{ name: "New agent <test>", path: "D:/Code/Project notes" }];
   const english = setupTemplate(false, projects);

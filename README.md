@@ -17,4 +17,4 @@ In **Agent settings → Linked projects**, repositories that T3 discovers under 
 2. Clone this repo and run `npm run build` from its root.
 3. In T3 Code, press `Alt`, choose **View → Use Custom Frontend…**, select `dist`, then click **Trust and Use**.
 
-The build also installs a local MCP server for Tasks and Memory. Rebuild after updating T3 Code.
+The build also installs a local MCP server. Main Agent chats with Claude and Codex can track tasks and look up native memories by default. If the tools are unavailable, you can still use both panels manually. Rebuild after updating T3 Code.

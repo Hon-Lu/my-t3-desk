@@ -13,7 +13,7 @@ function createBridge(api, native, modules) {
   }
   async function referenceId(ctx, row) {
     const a = ctx.agent;
-    if (!active(a) || a.tools === false || !ctx.identified || !ctx.memoryBase) return null;
+    if (!active(a) || !ctx.identified || !ctx.memoryBase) return null;
     if (!ctx.thread.draftId && shell(ctx.thread.id)?.toolOverrides?.mcpServers?.[server] === false) return null;
     const grant = { environment: ctx.environmentId, agent: a.id, provider: ctx.thread.provider,
       instance: ctx.thread.instanceId, account: await hash(ctx.memoryAccount) };
@@ -129,7 +129,7 @@ function createBridge(api, native, modules) {
     // A large legacy journal is indexed by the authorized local process.
     // Do not fetch hundreds of files on the critical path of a new turn.
     if (origin === "turn" && (files.truncated || files.entries.length >= 64)) return null;
-    if (files.truncated && origin === "idle" && a.tools !== false) return null;
+    if (files.truncated && origin === "idle") return null;
     if (files.truncated) throw unavailable();
     const names = files.entries.filter(e => e.kind === "file" && /^[a-z0-9_-]+\.json$/i.test(e.path))
       .map(e => e.path.slice(0, -5)).sort();
@@ -395,7 +395,7 @@ function createBridge(api, native, modules) {
   // Ordinary turns refresh their own grant. Bring already running or waiting
   // turns up to date on a settings change without touching historical chats.
   async function syncFolders(a) {
-    if (!active(a) || a.tools === false) return;
+    if (!active(a)) return;
     return serial(a, async () => {
       const snapshot = native.registry.get(native.threadCommands.snapshotAtom(a.environmentId));
       const chats = new Set(a.chats);
@@ -450,7 +450,7 @@ function createBridge(api, native, modules) {
     let a, sending;
     try {
       a = api.agents().find(agent => agent.chats.includes(input.threadId));
-      if (!active(a) || a.tools === false) return target;
+      if (!active(a)) return target;
       const draft = input.bootstrap?.createThread;
       const thread = draft ? { id: input.threadId } : api.threads(a).find(t => t.id === input.threadId);
       if (!thread || (draft && draft.projectId !== a.projectId)) return target;
@@ -458,7 +458,7 @@ function createBridge(api, native, modules) {
       sending.sends = (sending.sends || 0) + 1;
       return await serial(a, async state => {
         const latest = api.agents().find(v => v.id === a.id);
-        if (!active(latest) || latest.tools === false || latest.path !== a.path || latest.projectId !== a.projectId ||
+        if (!active(latest) || latest.path !== a.path || latest.projectId !== a.projectId ||
             !latest.chats.includes(thread.id) || !native.canOperate(a.environmentId))
           return target;
         const instance = input.modelSelection?.instanceId ?? draft?.modelSelection?.instanceId ?? thread.instanceId;
@@ -517,7 +517,7 @@ function createBridge(api, native, modules) {
     }
     if (Date.now() - state.last > (idle ? 45000 : 9000)) refresh();
   }
-  return { prepareTurn, observe, record, stopped, resume, disable, syncFolders, referenceId, available: active, history,
+  return { prepareTurn, observe, record, stopped, resume, disable, syncFolders, referenceId, history,
     archivedTask: (ctx, id) => scope(ctx.agent).archive?.get(id),
     archivedLink: (ctx, match) => {
       const archive = scope(ctx.agent).archive;

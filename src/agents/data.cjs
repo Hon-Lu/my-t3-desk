@@ -90,7 +90,8 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
   const agentsKey = () => "index:" + env();
   const records = () => store(agentsKey()) ?? [];
   const saveRecords = (rows) => {
-    store(agentsKey(), rows);
+    // Retire the old per-agent flag on normal saves, without a startup migration.
+    store(agentsKey(), rows.map(({ tools, ...record }) => record));
     changed();
   };
   function patch(id, update) {
@@ -506,7 +507,6 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
     const fields = {
       name: input.name,
       avatar: input.avatar,
-      ...(input.tools === undefined ? {} : { tools: input.tools }),
       provider: input.provider,
       path: project.path,
       excludedFolders,

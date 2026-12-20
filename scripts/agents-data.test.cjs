@@ -234,6 +234,21 @@ test("new workspaces use the normal project, folder and file APIs and open a bla
   assert.equal(api.current().agent.folders.length, 1);
 });
 
+test("agent saves retire the former tools setting and preserve existing chats and folder exclusions", async t => {
+  const { api, register, state, connect } = fixture(t);
+  const key = "index:local";
+  await register({ tools: false, excludedFolders: ["C:/app/private"] });
+  const [saved] = api.store(key);
+  assert.equal(Object.hasOwn(saved, "tools"), false);
+  api.store(key, [{ ...saved, tools: false }]);
+  const next = connect();
+  await next.save({ ...saved, name: "Updated", instructions: "original", original: "original",
+    environmentId: "local", folders: [], originalFolders: [] });
+  const [updated] = next.store(key);
+  assert.deepEqual(updated, { ...saved, name: "Updated" });
+  assert.deepEqual(state.writes, []);
+});
+
 test("discoveries follow T3 live, while opt-outs survive reconnects and never untrack anything", async t => {
   const { state, register, api, catalog, connect } = fixture(t);
   const one = { name: "OneId", path: "C:\\app\\OneID", discovered: true };

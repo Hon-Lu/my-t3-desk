@@ -193,7 +193,7 @@ dialog.mta-setup {
   .mta-bar #mta-count { display: inline-block; border-radius: 5px; margin-left: 3px; padding: 0 5px; background: var(--accent); }
   .mta-picker { padding: 0; overflow: hidden; }
   .mta-search-row { height: 34px; color: var(--muted-ink); padding: 0 12px; border-bottom: 1px solid var(--edge); }
-  #mta-options { height: 124px; padding: 4px; overflow: auto; }
+  #mta-options { height: 153px; padding: 4px; overflow: auto; }
   #mta-options > small { display: block; padding: 9px; }
   #mta-options button {
     justify-content: flex-start;
@@ -227,7 +227,7 @@ dialog.mta-setup {
   #mta-options .mta-check, #mta-options .mta-auto { margin-left: auto; }
   #mta-options .mta-auto { flex: none; color: var(--muted-ink); font-size: 12px; }
   #mta-options .mta-auto + .mta-check { margin-left: 0; }
-  [aria-checked=true] .mta-check, :is(#mta-confirm, #mta-tools):checked + .mta-check {
+  [aria-checked=true] .mta-check, #mta-confirm:checked + .mta-check {
     background: var(--primary);
     color: var(--primary-foreground);
     border-color: var(--primary);
@@ -268,11 +268,11 @@ dialog.mta-setup {
   #mta-file strong:first-child { color: var(--foreground); }
   #mta-file span { color: var(--success-foreground); }
   #mta-file .mta-ghost { color: var(--muted-ink); }
-  #mta-warning, #mta-consent, .mta-tools { margin-top: 9px; font-size: 12.5px; line-height: 1.6; color: var(--warning-ink); }
-  #mta-consent, .mta-tools { position: relative; display: flex; align-items: center; gap: 8px; color: var(--foreground); cursor: pointer; }
-  #mta-confirm, #mta-tools { position: absolute; width: 16px; height: 16px; opacity: 0; cursor: pointer; }
-  :is(#mta-confirm, #mta-tools):not(:checked) + .mta-check svg { visibility: hidden; }
-  :is(#mta-confirm, #mta-tools):focus-visible + .mta-check { outline: 2px solid var(--ring); outline-offset: 1px; }
+  #mta-warning, #mta-consent { margin-top: 9px; font-size: 12.5px; line-height: 1.6; color: var(--warning-ink); }
+  #mta-consent { position: relative; display: flex; align-items: center; gap: 8px; color: var(--foreground); cursor: pointer; }
+  #mta-confirm { position: absolute; width: 16px; height: 16px; opacity: 0; cursor: pointer; }
+  #mta-confirm:not(:checked) + .mta-check svg { visibility: hidden; }
+  #mta-confirm:focus-visible + .mta-check { outline: 2px solid var(--ring); outline-offset: 1px; }
   [data-mta-action=paths] { font-size: 12px; color: var(--muted-ink); }
   #mta-folders { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; max-height: 102px; flex: none; overflow: auto; }
   #mta-folders > * {
@@ -319,7 +319,7 @@ dialog.mta-setup {
     .mta-faces .mta-avatar { width: 30px; height: 30px; }
     textarea { height: 74px; }
     .mta-bar { margin-top: 11px; }
-    #mta-options { height: 95px; }
+    #mta-options { height: 124px; }
     .mta-code { padding-block: 9px; }
     #mta-file { font-size: 13px; line-height: 1.48; }
     .mta-rail-preview { padding-block: 7px; margin: 7px 0 3px; }
@@ -327,7 +327,7 @@ dialog.mta-setup {
   @media (min-width: 741px) and (max-height: 727px) {
     & { max-height: calc(100dvh - 28px); }
     .mta-columns { height: calc(100dvh - 140px); }
-    #mta-options { height: 67px; }
+    #mta-options { height: 95px; }
     .mta-faces { margin-block: 4px 9px; }
     .mta-bar { margin-top: 7px; }
   }

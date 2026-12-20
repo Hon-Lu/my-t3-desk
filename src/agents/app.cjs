@@ -112,8 +112,7 @@ function install(native, modules) {
   api.save = async input => {
     const previous = input.id && api.agents().find(a => a.id === input.id);
     await save(input);
-    if (previous && input.tools === false) await bridge.disable(previous);
-    else if (previous && JSON.stringify(previous.excludedFolders ?? []) !== JSON.stringify(input.excludedFolders ?? [])) {
+    if (previous && JSON.stringify(previous.excludedFolders ?? []) !== JSON.stringify(input.excludedFolders ?? [])) {
       await bridge.syncFolders(api.agents().find(a => a.id === input.id));
     }
   };
@@ -124,7 +123,6 @@ function install(native, modules) {
   api.taskHistory = bridge;
   api.taskRules = modules;
   api.memoryReference = bridge.referenceId;
-  api.toolsAvailable = bridge.available;
   const setup = modules.createSetup(api);
   Object.assign(api, {
     avatar: setup.avatar,

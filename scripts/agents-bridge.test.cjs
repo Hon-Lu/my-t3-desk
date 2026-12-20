@@ -61,15 +61,12 @@ function harness() {
 }
 
 test("draft promotion does not need the current route, does not modify a prompt or unregistered chat", async () => {
-  const { a, api, bridge, request, draft, config, files, changes } = harness();
+  const { api, bridge, request, draft, config, files, changes } = harness();
   const other = { ...request, input: { threadId: "another" } };
   assert.equal(await bridge.prepareTurn(other), other);
   const remote = { ...request, environmentId: "remote" };
   assert.equal(await bridge.prepareTurn(remote), remote);
-  a.tools = false;
-  assert.equal(await bridge.prepareTurn(draft), draft);
   assert.deepEqual(changes, []);
-  a.tools = true;
   assert.equal(api.current(), null);
   const result = await bridge.prepareTurn(draft);
   assert.deepEqual(result.input, { ...draft.input, myT3AgentTools: true });
@@ -82,6 +79,38 @@ test("draft promotion does not need the current route, does not modify a prompt 
   assert.equal(files.get(".my-t3-agents/.gitignore").trim(), "*");
   assert.equal(JSON.parse(files.get(".my-t3-agents/local/agent/chats/new.json")).account.length, 64);
   assert(![...files.keys()].some(k => k.endsWith("AGENTS.md")));
+});
+
+test("legacy agent settings cannot disable Tasks or native memory for Claude and Codex", async () => {
+  for (const provider of ["claude", "codex"]) {
+    const { a, api, bridge, draft, request, row, identity, files, changes } = harness();
+    a.tools = false;
+    a.excludedFolders = ["/workspace/secret"];
+    identity.provider = provider;
+    identity.memoryBase = provider === "claude" ? "~/.claude" : "~/.codex";
+    const instanceId = provider === "claude" ? "claudeAgent" : "codex";
+    request.input.modelSelection = { instanceId };
+    draft.input.modelSelection = { instanceId };
+    const original = structuredClone(request);
+    const file = ".my-t3-agents/local/agent/chats/t.json";
+    files.set(file, JSON.stringify({ disabled: true }));
+    await bridge.prepareTurn(request);
+    const grant = JSON.parse(files.get(file));
+    assert.equal(grant.provider, provider);
+    assert.deepEqual(grant.excludedFolders, a.excludedFolders);
+    assert.equal(row.toolOverrides.mcpServers.my_t3_agents, true);
+    assert.deepEqual(request, original);
+    const ctx = { agent: a, environmentId: api.environmentId, ...identity, thread: { id: "t", instanceId, provider } };
+    const fileName = provider === "claude" ? "/projects/-workspace/memory/entry.md" : "/memories/MEMORY.md";
+    const note = { group: { path: a.path }, path: identity.memoryBase + fileName, body: "An entry" };
+    assert.match(await bridge.referenceId(ctx, note), /^[a-f0-9]{20}$/);
+    assert.equal((await bridge.prepareTurn(draft)).input.myT3AgentTools, true);
+    assert.equal(changes.filter(k => k === "settings").length, 1);
+    row.latestRun = { status: "running" };
+    a.excludedFolders = [];
+    await bridge.syncFolders(a);
+    assert.deepEqual(JSON.parse(files.get(file)).excludedFolders, []);
+  }
 });
 
 test("memory opt-outs follow new and active turns without prompt edits or reviving disabled grants", async () => {
@@ -125,7 +154,7 @@ test("a failed live refresh warns once and the next turn gets the saved selectio
   assert.deepEqual(grant.excludedFolders, a.excludedFolders);
 });
 
-test("busy chats are untouched and disabling revokes only owned switches and registration", async () => {
+test("busy chats are untouched and removing an agent revokes only owned switches and registration", async () => {
   const { a, bridge, row, request, changes, config, files } = harness();
   row.running = true;
   await bridge.prepareTurn(request);
@@ -232,7 +261,7 @@ test("a draft reference and runtime agree on the same source across path aliases
   assert.equal(await bridge.referenceId({ ...ctx, identified: false }, row), null);
 });
 
-test("opted-out, archived, moved and delegated chats do not receive a grant", async () => {
+test("native T3 opt-outs, archived, moved and delegated chats do not receive a grant", async () => {
   for (const patch of [{ toolOverrides: { mcpServers: { my_t3_agents: false } } }, { archivedAt: 1 },
     { projectId: "elsewhere" }, { delegatedFrom: "other" }, { latestRun: { status: "waiting" } }]) {
     const d = harness();
