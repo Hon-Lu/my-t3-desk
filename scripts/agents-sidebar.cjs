@@ -4,7 +4,7 @@
 // watermark fallback for older servers. All names are local to the main chunk.
 function bindSidebar(js, one) {
   const [, gt] = one(js,
-    /\{routeReveal:[\w$]+\}=[\w$]+,([\w$]+)=[\w$]+\(\),[\w$]+=[\w$]+\(\),\{projects:[\w$]+,serverConfigs:[\w$]+,projectGroups:/g,
+    /\{routeReveal:[\w$]+\}=[\w$]+,([\w$]+)=[\w$]+\(\),[\w$]+=[\w$]+\(\),(?:.{1,100}?new Set\([\w$]+\).{1,100}?,)?\{(?:environments:[\w$]+,)?projects:[\w$]+,serverConfigs:[\w$]+,projectGroups:/g,
     "sidebar translations");
   const [, status, , visited, woke] = one(js,
     /([\w$]+)\(([\w$]+),([\w$]+)\(\2\.lastVisitedAt,[\w$]+\),([\w$]+)\(\2,\{now:[\w$]+\.now\}\),[\w$]+\)/g,

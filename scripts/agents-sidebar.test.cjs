@@ -25,6 +25,9 @@ test("sidebar bindings take native selectors and the reference sensor, failing c
   }
   const { gt, code } = bindSidebar(js, one);
   assert.equal(gt, "r");
+  const beta = js.replace("{projects:a", "a=read(ids),o;t[0]===a?o=t[1]:(o=new Set(a),t[0]=a,t[1]=o);" +
+    "let picked=o,{environments:env,projects:a");
+  assert.deepEqual(bindSidebar(beta, one), { gt, code });
   assert.equal(code, "{status:status,visited:visited,woke:wake,visits:store,key:key,sensor:Sensor," +
     "distance:6,finish:finish,drop:drop,move:move}");
   assert.throws(() => bindSidebar(js.replace("onFinish", "cleanup"), one), /thread reference drag/);
