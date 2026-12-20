@@ -130,7 +130,7 @@ function createData(native, getUI, changed, toast, readMemories) {
     const d = t?.kind === "draft" && drafts.getState().getDraftSession(t.draftId);
     return d?.environmentId === env() ? d.threadId : null;
   }
-  function threads(a) {
+  function threads(a, signalFor) {
     if (!a || a.unavailable) return [];
     const state = drafts.getState(),
       list = [],
@@ -182,6 +182,7 @@ function createData(native, getUI, changed, toast, readMemories) {
           (native.translate?.("New chat") ?? "New chat"),
         time: row?.updatedAt || draft?.createdAt,
         latestRun: row?.latestRun,
+        signal: row && signalFor ? signalFor(row) : null,
         running: row?.latestRun?.status === "running",
         canArchive: !!row && canOperate && native.canArchive(row.runtime),
         canDelete: draft

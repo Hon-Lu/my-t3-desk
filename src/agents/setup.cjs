@@ -323,13 +323,14 @@ function sidebarPreview(api, t, { name, avatar: face, provider, count }, agent, 
   const header = `<div class="mta-head">
     <div class="mta-btn mta-agent">
       ${avatar(face)}<span class="mta-caption"><strong class="mta-clip">${esc(name || t("New agent", "新建智能体"))}</strong><small>${summary}</small></span>
+      ${agent?.fold ? api.signalSummary(chats)?.outerHTML ?? "" : ""}
       <span class="mta-chevron${agent?.fold ? " -rotate-90" : ""}">${railIcon("down")}</span>
     </div>
     <span class="mta-btn mta-small">${railIcon("more")}</span>
   </div>`;
   if (agent?.fold || !row) return header;
   const current = !agent || api.activeId?.() === row.id;
-  const state = row.pending || row.running ? `<span class="mta-state">${row.pending ? "!" : "●"}</span>` : "";
+  const state = api.signalBadge(row.signal)?.outerHTML ?? "";
   const main = !agent || row.id === agent.main ? `<small class="mta-main">${t("main", "主对话")}</small>` : "";
   const when = row.draftId ? t("Draft", "草稿") : api.age(row.time);
   const glyph = ["claude", "codex"].includes(row.provider) ? railIcon(row.provider) : icon("chat");
@@ -475,7 +476,7 @@ function createSetup(api) {
       api.toast(t("This agent’s local project is unavailable.", "此智能体的本地项目不可用。"));
       return;
     }
-    const chats = agent ? api.threads(agent) : [];
+    const chats = agent ? api.sidebarThreads(agent) : [];
     const basePath = trimPath(api.home || "");
     const occupied = new Set([...projects, ...api.agents()].map((p) => pathKey(p.path)));
     const modal = document.createElement("dialog");

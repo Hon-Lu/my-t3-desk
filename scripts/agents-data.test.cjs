@@ -366,12 +366,34 @@ test("original reply navigation reactivates a native citation and leaves foreign
   assert.equal(link.searchParams.get("end"), "7");
 });
 
+test("only sidebar consumers resolve status, and only for saved chats", async t => {
+  const { api, agent, row, promote } = await chatPair(t, false);
+  const signal = { kind: "approval" };
+  const select = shell => {
+    assert.equal(shell, row);
+    return signal;
+  };
+  assert.equal(api.threads(agent, select).find(r => r.id === row.id).signal, null);
+  promote();
+  row.pendingSubagentRequest = "approval";
+  const saved = api.threads(agent, select).find(r => r.id === row.id);
+  assert.equal(saved.signal, signal);
+  assert.equal(saved.running, false);
+  assert.equal(api.current().thread.signal, null);
+});
+
 test("chat menus match T3 actions, language and the delete confirmation setting", () => {
   const draft = chatMenuItems({ draftId: "d1", canDelete: true }, true);
   const saved = chatMenuItems({ canDelete: true, canArchive: true }, true);
   assert.deepEqual(draft.map((i) => i.label), ["Make main", "Delete…"]);
   assert.deepEqual(saved.map((i) => i.label), ["Make main", "Archive", "Delete…"]);
   assert.deepEqual(saved.map((i) => translate(i.label, "zh")), ["设为主对话", "归档", "删除…"]);
+  const shortcuts = [{ id: "pin" }, { id: "unread" }];
+  assert.deepEqual(chatMenuItems({}, true, true, shortcuts).map(i => i.id), ["pin", "unread"]);
+  assert.deepEqual(chatMenuItems({}, true, false, shortcuts).map(i => i.id),
+    ["pin", "unread", "main", "archive", "delete"]);
+  assert.deepEqual(chatMenuItems({}, true, true), []);
+  assert.deepEqual(chatMenuItems({ draftId: "d1" }, true, true), []);
   assert.equal(draft.at(-1).destructive, true);
   assert.equal(saved.at(-1).destructive, true);
   const locked = chatMenuItems({ canArchive: false, canDelete: false }, false);
@@ -593,7 +615,8 @@ test("action bindings reject ambiguous handlers, mismatched stores and swapped o
     "reorderActiveThread:x,markThreadUnread:y,archiveThread:arc,deleteThread:del}=actions()",
     "let a=api(),d=store.getState().getDraftSession(k);if(!d||d.promotedTo)return;",
     "case`discard`:{let t=store.getState().getDraftSession(k);t&&!t.promotedTo&&discard(k);return}",
-    "canOperate:access(t.environmentId,scope),canTriage:ok(),isRunning:!idle(t.runtime),hasCompletedRun:r",
+    "canOperate:access(t.environmentId,scope),canTriage:ok(),isRunning:!idle(t.runtime),hasCompletedRun:r(t.latestRun,t.source)",
+    "case`pin`:pin(t);return;case`unpin`:unpin(t);return;case`turn-into-project`:",
     "case`archive`:{if(ask){let e=await a.dialogs.confirm(title)}let x=await arc(t,{onArchived:f});}",
     "case`delete`:{if(warn){let e=await a.dialogs.confirm(title)}let x=await del(t);}",
   ].join(";");
@@ -603,8 +626,9 @@ test("action bindings reject ambiguous handlers, mismatched stores and swapped o
     discardDraft: "discard",
     canOperate: "env=>access(env,scope)",
     canArchive: "idle",
+    canMarkUnread: "r",
   });
-  assert.equal(actions.bindings, "archiveThread:arc,deleteThread:del,confirmArchive:ask,confirmDelete:warn");
+  assert.equal(actions.bindings, "pin:pin,unpin:unpin,unread:y,archiveThread:arc,deleteThread:del,confirmArchive:ask,confirmDelete:warn");
   assert.throws(() => sidebarActions(sample + sample, "store"), /thread actions/);
   assert.throws(() => sidebarActions(sample, "different"), /store mismatch/);
   assert.throws(() => sidebarActions(sample.replace("await arc", "await del"), "store"), /action mismatch/);

@@ -2,6 +2,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { bindTools, patchLaunch } = require("./agents-tools.cjs");
 const { patchNavigation } = require("./agents-navigation.cjs");
+const { bindSidebar } = require("./agents-sidebar.cjs");
 const { patchStore, patchTabs } = require("./agents-surfaces.cjs");
 
 // T3 has no sidebar extension API. Bind the existing React and Effect stores at
@@ -16,9 +17,9 @@ function one(js, re, what) {
 // Match the sidebar's own handlers, including permission and confirmation
 // settings. Fail the build if an upstream change makes a binding ambiguous.
 function sidebarActions(js, drafts) {
-  const [, archive, remove] = one(
+  const [, unread, archive, remove] = one(
     js,
-    /reorderActiveThread:[\w$]+,markThreadUnread:[\w$]+,archiveThread:([\w$]+),deleteThread:([\w$]+)\}=[\w$]+\(\)/g,
+    /reorderActiveThread:[\w$]+,markThreadUnread:([\w$]+),archiveThread:([\w$]+),deleteThread:([\w$]+)\}=[\w$]+\(\)/g,
     "thread actions"
   );
   const [, local, store, , , discard] = one(
@@ -27,9 +28,16 @@ function sidebarActions(js, drafts) {
     "draft actions"
   );
   if (store !== drafts) throw new Error("T3 draft store mismatch.");
-  const [, scope, operate, canArchive] = one(
+  // Bind the sidebar wrappers, so grouped unpin confirmation and native
+  // error reporting stay identical to the original menu.
+  const [, pin, , unpin] = one(
     js,
-    /canOperate:([\w$]+)\([\w$]+\.environmentId,([\w$]+)\),canTriage:[^;]{1,440}?isRunning:!([\w$]+)\([\w$]+\.runtime\),hasCompletedRun:/g,
+    /case\x60pin\x60:([\w$]+)\(([\w$]+)\);return;case\x60unpin\x60:([\w$]+)\(\2\);return;case\x60turn-into-project\x60:/g,
+    "pin handlers"
+  );
+  const [, scope, operate, canArchive, canMarkUnread] = one(
+    js,
+    /canOperate:([\w$]+)\([\w$]+\.environmentId,([\w$]+)\),canTriage:[^;]{1,440}?isRunning:!([\w$]+)\([\w$]+\.runtime\),hasCompletedRun:([\w$]+)\(([\w$]+)\.latestRun,\5\.source\)/g,
     "thread permissions"
   );
   const [, confirmArchive, archiveCall, confirmDelete, deleteCall] = one(
@@ -39,11 +47,12 @@ function sidebarActions(js, drafts) {
   );
   if (archive !== archiveCall || remove !== deleteCall) throw new Error("T3 thread action mismatch.");
   return {
-    bindings: `archiveThread:${archive},deleteThread:${remove},confirmArchive:${confirmArchive},confirmDelete:${confirmDelete}`,
+    bindings: `pin:${pin},unpin:${unpin},unread:${unread},archiveThread:${archive},deleteThread:${remove},confirmArchive:${confirmArchive},confirmDelete:${confirmDelete}`,
     deps: {
       readLocalApi: local,
       discardDraft: discard,
       canArchive,
+      canMarkUnread,
       canOperate: `env=>${scope}(env,${operate})`,
     },
   };
@@ -130,7 +139,8 @@ function patchMain(js, bundle, defaults = {}) {
   );
   const [, , react] = hook;
   const actions = sidebarActions(js.slice(sidebar.index, sidebar.index + 60000), hook[1]);
-  const binding = `(0,${react}.useLayoutEffect)(()=>{myT3Agents.connect({environmentId:${env},target:${target},router:${sidebar[3]},start:${start},mobile:${sidebar[4]},${actions.bindings}})});`;
+  const rail = bindSidebar(js, one);
+  const binding = `(0,${react}.useLayoutEffect)(()=>{myT3Agents.connect({gt:${rail.gt},environmentId:${env},target:${target},router:${sidebar[3]},start:${start},mobile:${sidebar[4]},${actions.bindings}})});`;
   const at = sidebar.index + hook.index;
   const deps = {
     threadCommands: tools.threads,
@@ -138,6 +148,7 @@ function patchMain(js, bundle, defaults = {}) {
     React: react,
     toastManager,
     navigation: "myT3Navigation",
+    sidebar: rail.code,
     pins: "myT3Pins",
     registry,
     query,
@@ -190,7 +201,7 @@ function patchDraft(js) {
 function prepareAgents(source, runtime) {
   const dir = path.join(__dirname, "..", "src", "agents");
   const read = (name) => fs.readFileSync(path.join(dir, name), "utf8");
-  const modules = ["locale", "data", "setup", "memory", "journal", "workflow", "bridge", "activity", "trial", "replies", "panels", "surfaces", "app"].map(
+  const modules = ["locale", "data", "sidebar", "setup", "memory", "journal", "workflow", "bridge", "activity", "trial", "replies", "panels", "surfaces", "app"].map(
     (name) =>
       "const " +
       name +
@@ -201,7 +212,7 @@ function prepareAgents(source, runtime) {
   const bundle =
     "native=>{\n" +
     modules.join("\n") +
-    "\nreturn app.install(native,{...locale,...data,...setup,...memory,...journal,...workflow,...bridge,...activity,...trial,...replies,...panels,...surfaces})}";
+    "\nreturn app.install(native,{...locale,...data,...sidebar,...setup,...memory,...journal,...workflow,...bridge,...activity,...trial,...replies,...panels,...surfaces})}";
   const assets = fs.readdirSync(path.join(source, "assets"));
   // Use the same driver fallback as getDefaultProviderInstanceModel while
   // an enabled provider is still loading its model catalog.
