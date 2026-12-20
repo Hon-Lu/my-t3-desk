@@ -3,6 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
+const { memoryFolders } = require("../agents/memory.cjs");
 const { revision } = require("../agents/journal.cjs");
 
 const SERVER = "my_t3_agents";
@@ -51,7 +52,7 @@ function createSession({ home, environment, agent, project, thread = process.env
         grant.project !== project || key(target.workspace_root) !== key(base) || key(base) !== key(grant.root) ||
         grant.instance !== active.providerInstanceId || !["codex", "claude"].includes(grant.provider))
       reject("This thread is not an enrolled top-level Agent chat.");
-    return { grant, active, folders: JSON.parse(target.tracked_folders_json || "[]").filter(f => !f.discovered) };
+    return { grant, active, folders: memoryFolders(base, JSON.parse(target.tracked_folders_json || "[]"), grant.excludedFolders) };
   }
   function runById(id) {
     return row("SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id=? AND run_id=?", thread, id);
@@ -141,44 +142,87 @@ function createSession({ home, environment, agent, project, thread = process.env
     return groups;
   }
 
-  function verify({ runId, receipt, state, review }) {
+  function taskUpdates(run) {
+    return db.prepare(
+      "SELECT t.ordinal,t.payload_json FROM orchestration_v2_projection_turn_items t JOIN orchestration_v2_projection_nodes n ON n.node_id=t.node_id AND n.thread_id=t.thread_id AND n.run_id=t.run_id " +
+      "WHERE t.thread_id=? AND t.run_id=? AND t.provider_thread_id=? AND n.parent_node_id=? AND t.parent_item_id IS NULL AND t.status='completed' AND t.type='dynamic_tool' AND instr(t.payload_json,?)>0 ORDER BY t.ordinal"
+    ).all(thread, run.id, run.providerThreadId, run.rootNodeId, SERVER).flatMap(({ ordinal, payload_json }) => {
+      const c = JSON.parse(payload_json);
+      if (c.toolSource?.key !== "mcp:" + SERVER || !Array.isArray(c.output) ||
+          ![SERVER + ".task_update", "mcp__" + SERVER + "__task_update"].includes(c.toolName)) return [];
+      const updates = [];
+      for (const part of c.output) {
+        if (part.type !== "text") continue;
+        try {
+          const result = JSON.parse(part.text);
+          if (result?.receipt) updates.push({ ordinal, state: c.input?.state,
+            id: result.id, receipt: result.receipt, revision: result.revision });
+        } catch { /* A tool error is not a receipt. */ }
+      }
+      return updates;
+    });
+  }
+
+  function verify({ runId, receipt, state, review, event }) {
     const run = runById(runId);
     if (!run || ["cancelled","failed","rolled_back","interrupted"].includes(run.status)) return { discard: true };
     const waiting = run.status !== "completed";
     if (waiting && !["running", "waiting"].includes(run.status)) return { discard: true };
-    const calls = db.prepare(
-      "SELECT t.payload_json FROM orchestration_v2_projection_turn_items t JOIN orchestration_v2_projection_nodes n ON n.node_id=t.node_id AND n.thread_id=t.thread_id AND n.run_id=t.run_id " +
-      "WHERE t.thread_id=? AND t.run_id=? AND t.provider_thread_id=? AND n.parent_node_id=? AND t.parent_item_id IS NULL AND t.status='completed' AND t.type='dynamic_tool' AND instr(t.payload_json,?)>0 ORDER BY t.ordinal"
-    ).all(thread, runId, run.providerThreadId, run.rootNodeId, SERVER).map(v => JSON.parse(v.payload_json))
-      .filter(c => c.toolSource?.key === "mcp:" + SERVER &&
-        [SERVER + ".task_update", "mcp__" + SERVER + "__task_update"].includes(c.toolName));
-    const call = calls.find(c => c.output?.some?.(part => {
-      try { return part.type === "text" && JSON.parse(part.text).receipt === receipt; }
-      catch { return false; }
-    }));
+    const calls = taskUpdates(run);
+    const call = calls.find(c => c.receipt === receipt);
     if (!call) return waiting ? null : { discard: true };
     // Pending receipts can outlive the provider and the previous tool schema.
     if (state !== "deliver" && !review) return {};
     if (waiting) return null;
+    return verifyDelivery(run, calls, call, event?.id);
+  }
+
+  // A processed delivery no longer has a pending file. Only retry when the
+  // original root receipt identifies this exact, still-unchanged revision.
+  function retryDelivery(task) {
+    if (!task.manualLink || task.threadId !== thread || !task.runId || task.state === "done") return;
+    const run = runById(task.runId);
+    if (run?.status !== "completed") return;
+    const calls = taskUpdates(run);
+    const call = calls.find(c => c.id === task.id && c.revision === task.updatedAt);
+    if (call) return verifyDelivery(run, calls, call, task.id, true).reply;
+  }
+
+  function verifyDelivery(run, calls, call, taskId, retry = false) {
+    const runId = run.id;
     // A tool call occurs before the final answer. Never attach a progress
     // message, an async child result or a later turn to that delivery.
-    const deliveries = calls.filter(c => ["deliver", "review"].includes(c.input?.state) && c.output?.some?.(part => {
-      try { return !!JSON.parse(part.text).receipt; } catch { return false; }
-    }));
+    const deliveries = calls.filter(c => ["deliver", "review"].includes(c.state));
     if (deliveries.length !== 1 || deliveries[0] !== call) return { manual: true };
     const replies = db.prepare(
-      "SELECT t.payload_json FROM orchestration_v2_projection_turn_items t JOIN orchestration_v2_projection_nodes n ON n.node_id=t.node_id AND n.thread_id=t.thread_id AND n.run_id=t.run_id " +
+      "SELECT t.ordinal,t.payload_json FROM orchestration_v2_projection_turn_items t JOIN orchestration_v2_projection_nodes n ON n.node_id=t.node_id AND n.thread_id=t.thread_id AND n.run_id=t.run_id " +
       "WHERE t.thread_id=? AND t.run_id=? AND t.provider_thread_id=? AND n.parent_node_id=? AND t.ordinal>? AND t.parent_item_id IS NULL AND t.status='completed' AND t.type='assistant_message' ORDER BY t.ordinal"
-    ).all(thread, runId, run.providerThreadId, run.rootNodeId, call.ordinal).map(v => JSON.parse(v.payload_json))
-      .filter(m => !m.streaming && m.delivery !== "async" && m.messageId &&
+    ).all(thread, runId, run.providerThreadId, run.rootNodeId, call.ordinal)
+      .map(v => ({ ...JSON.parse(v.payload_json), ordinal: v.ordinal }))
+      .filter(m => !m.streaming && m.delivery !== "async" &&
         (m.phase === "final_answer" || (!m.phase && run.modelSelection?.instanceId === run.providerInstanceId)));
-    if (replies.length !== 1) return { manual: true };
-    const msg = row("SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id=? AND run_id=? AND message_id=? AND role='assistant' AND streaming=0", thread, runId, replies[0].messageId);
+    const last = replies.at(-1);
+    if (!last?.messageId || (retry && replies.length < 2)) return { manual: true };
+    // A goal can continue within one run after its first final answer. Only
+    // resolve that case when every receipt targets this card and the provider
+    // explicitly identifies the answers. Never fall back to an older version.
+    if (replies.length > 1) {
+      if (!call.id || call.id !== taskId || calls.some(c => c.id !== call.id) ||
+          replies.some(m => m.phase !== "final_answer") || last.ordinal === replies.at(-2).ordinal)
+        return { manual: true };
+      // Steering can introduce a different request without starting a new run.
+      const intervening = db.prepare(
+        "SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id=? AND run_id=? AND type='user_message' " +
+        "AND ordinal>? AND ordinal<? AND json_extract(payload_json,'$.createdBy')='user' LIMIT 1"
+      ).get(thread, runId, replies[0].ordinal, last.ordinal);
+      if (intervening) return { manual: true };
+    }
+    const msg = row("SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id=? AND run_id=? AND message_id=? AND role='assistant' AND streaming=0", thread, runId, last.messageId);
     if (!msg?.text?.trim() || msg.workflowScript || msg.notification || msg.idleCompaction || msg.delegatedCompletion ||
-        msg.nodeId !== replies[0].nodeId || !Number.isFinite(Date.parse(msg.createdAt))) return { manual: true };
+        msg.id !== last.messageId || msg.nodeId !== last.nodeId || !Number.isFinite(Date.parse(msg.createdAt))) return { manual: true };
     return { reply: { id: msg.id, rev: revision(msg.text), at: Date.parse(msg.createdAt), acceptedAt: null } };
   }
-  return { root, data, thread, context, current, authorize, verify, assignments, historyRuns, close: () => db.close() };
+  return { root, data, thread, context, current, authorize, verify, retryDelivery, assignments, historyRuns, close: () => db.close() };
 }
 
 module.exports = { SERVER, createSession, safeId, reject, key };

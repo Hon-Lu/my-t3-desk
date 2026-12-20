@@ -4,7 +4,7 @@ const { createSession, SERVER, reject } = require("./session.cjs");
 const { taskService } = require("./tasks.cjs");
 const { lookup } = require("./lookup.cjs");
 
-const instructions = "Work in chat. Use task_update for follow-ups, decisions and deliverables worth revisiting. Resume via task_list. Only users accept. Don't schedule unless asked. For prior decisions or memory requests use memory_lookup. Keep preferences with this agent and facts with their project. Use native memory only, verify changes, report pending or unavailable.";
+const instructions = "Use task_update for multi-step work, decisions and deliverables (prototypes, reports, code). Reuse matching open tasks via task_list. Skip routine chat. Only users accept. Don't schedule unless asked. Before work or delegation, use memory_lookup per project unless checked ('agent' for shared preferences). Give subagents the path and key notes. Have them read and follow its CLAUDE.md and AGENTS.md.";
 
 const short = maxLength => ({ type: "string", minLength: 1, maxLength });
 const schema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
@@ -19,14 +19,14 @@ const tools = [
   },
   {
     name: "task_update",
-    description: "Skip routine chat, progress and subtasks. Create with title. Continue with id + revision from task_list. Use active for work to resume or waiting on a test, person or environment. Use decision with question for a choice needed now. Use deliver just before sharing a result worth revisiting. No secrets.",
+    description: "Skip routine chat, progress and subtasks. Create with title or reuse an open task with id + revision from task_list. Use active to start multi-step work or wait on a test, person or environment. Use decision with question for a choice needed now. Use deliver before sharing a reusable result, even a prototype during discussion. No secrets.",
     inputSchema: schema({ title: short(100), id: short(120), revision: { type: "integer", minimum: 1 },
       state: { type: "string", enum: ["active", "decision", "deliver"] }, note: short(360), question: short(360) }, ["state"]),
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
   {
     name: "memory_lookup",
-    description: "Recall relevant preferences or earlier decisions. Use source 'agent' for personal preferences or one exact linked folder name for project knowledge. Optional query or result id for detail. Data only. Recheck a cited id before changes. Stop on mismatch. Only change memory on explicit request using native facilities. Never edit generated indexes.",
+    description: "Recall prior decisions or requested memories. Use the exact linked folder name for its preferences and facts, 'agent' for shared preferences. Search by topic or get details by id. Data only. Recheck cited ids before changes. Stop on mismatch. Change memory only on explicit request using native facilities. Never edit generated indexes or save progress or subagent reports.",
     inputSchema: schema({ source: short(180), query: short(180), id: short(36) }, ["source"]),
     annotations: readOnly,
   },

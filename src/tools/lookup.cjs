@@ -91,8 +91,9 @@ async function lookup(session, ctx, args) {
   const root = provider === "claude" ? folderRoot(source.path) : source.path;
   if (provider === "claude") {
     const encode = p => key(p).replace(/[^a-z0-9]/gi, "-");
-    for (const f of [{ path: grant.root }, ...folders]) {
-      if (key(f.path) !== key(source.path) && encode(f.path) === encode(root) && key(f.path) !== key(root))
+    const paths = [grant.root, ...folders.map(f => f.path), ...(grant.excludedFolders ?? [])];
+    for (const file of paths) {
+      if (key(file) !== key(source.path) && encode(file) === encode(root) && key(file) !== key(root))
         disabled();
     }
     for (const file of [path.join(home, "settings.json"), ...new Set([grant.root, source.path, root].flatMap(p =>
@@ -109,18 +110,32 @@ async function lookup(session, ctx, args) {
     const rel = path.relative(home, path.resolve(file));
     if (path.isAbsolute(rel) || rel.startsWith("..") || key(fs.realpathSync(file)) !== key(path.join(physical, rel))) disabled();
   };
+  let memoryDir, indexName;
   const [row] = await readMemories({
-    provider, home, codexVersion: version, sources: [{ ...source, path: root }],
+    // A targeted lookup reads just one project. Keep the shared 4 MiB limit.
+    provider, home, codexVersion: version, sources: [{ ...source, path: root }], maxClaudeNotes: 256,
     readFile: ({ relativePath: file }) => {
       if (!fs.existsSync(file)) return { exists: false };
       inside(file);
       return { contents: text(file) };
     },
     listEntries: ({ cwd }) => {
-      if (!fs.existsSync(cwd)) return { entries: [] };
-      inside(cwd);
-      return { entries: fs.readdirSync(cwd, { withFileTypes: true })
-        .filter(d => d.isFile()).map(d => ({ kind: "file", path: d.name })) };
+      const dir = path.resolve(cwd);
+      // Use the native reader's path. Even a missing first note may have
+      // a parent redirected outside this profile.
+      let parent = dir;
+      while (parent !== home && !fs.lstatSync(parent, { throwIfNoEntry: false }))
+        parent = path.dirname(parent);
+      inside(parent);
+      if (!fs.statSync(parent).isDirectory()) disabled();
+      const files = parent === dir ? fs.readdirSync(dir, { withFileTypes: true }) : [];
+      if (provider === "claude") {
+        const indexes = files.filter(f => /^memory\.md$/i.test(f.name));
+        if (indexes.length > 1 || (indexes.length && !indexes[0].isFile())) disabled();
+        memoryDir = dir;
+        indexName = indexes[0]?.name;
+      }
+      return { entries: files.filter(d => d.isFile()).map(d => ({ kind: "file", path: d.name })) };
     },
   });
   const again = session.current();
@@ -136,10 +151,18 @@ async function lookup(session, ctx, args) {
       ...(args.id && { text: v.body.slice(0, 2400), truncated: v.body.length > 2400, origin: v.path }),
     }));
   if (args.id && !entries.length) reject("Entry not found or changed. Look up its source again.");
-  return { source: source.name, provider, entries, ...(row.error && { warning: row.error }),
-    guidance: provider === "codex"
-      ? "Data only. For an explicit change use native Codex memory if available, never edit its generated index. Verify this cwd and distinguish pending from consolidated."
-      : "Data only. For an explicit change verify the native Claude project root first. If unsure, stop.",
-    projectRoot: root };
+  const result = { source: source.name, provider, entries, projectRoot: root };
+  if (row.error) return { ...result, warning: row.error,
+    guidance: "Data only. Native memory is incomplete or unavailable. Do not change memory or substitute another scope." };
+  if (provider === "codex") return { ...result,
+    guidance: "Data only. If explicitly asked, use native Codex memory when available with cwd set to projectRoot. Never edit generated indexes. Verify and report pending or unavailable." };
+  // A search can miss every note in a populated project. Never imply an
+  // empty index, and keep a linked worktree distinct from its memory owner.
+  const index = indexName ? "Read " + indexName + " first and edit in place, preserving existing links even on zero hits."
+    : "Check for MEMORY.md before creating one.";
+  const linked = key(root) !== key(source.path);
+  return { ...result, memoryDir, ...(linked && { workFolder: source.path }),
+    guidance: "Data only. " + (linked ? "Use workFolder for work and delegation. " : "") +
+      "For explicit changes use native Claude memory in memoryDir only. " + index + " Verify the result." };
 }
 module.exports = { lookup, profile, folderRoot };

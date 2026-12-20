@@ -202,6 +202,245 @@ function browser(d, managed) {
   return { ctx, api, key, messages, reads, model: createPanelModel(api), connect, bridge: connect() };
 }
 
+test("only the user can resume the exact stop, without attaching a reply or resurrecting a closed task", () => {
+  const first = { ...card("stopped", 55, "ask"), note: "Keep this", runId: "r",
+    runs: [{ id: "r", at: 22, version: 1, nodes: [{ id: "child", status: "completed" }] }] };
+  const create = taskEvent("create", null, first);
+  const remove = taskEvent("stop", first, null);
+  const snapshot = journal.replayTasks([remove, create]).stopped[0];
+  const resume = journal.resumeEvent("resume", snapshot);
+  const { stoppedAt, ...original } = snapshot;
+  assert.deepEqual(original, first);
+  for (const edit of [{ by: "agent" }, { by: "import" }, { before: 1 }, { threadId: "other" },
+      { task: { ...first, updatedAt: resume.at, title: "different" } }, { at: stoppedAt }]) {
+    const bad = journal.replayTasks([{ ...resume, ...edit }], [], [snapshot]);
+    assert.deepEqual(bad.conflicts, ["resume"]);
+    assert.deepEqual(bad.items, []);
+  }
+  const restored = journal.replayTasks([create, remove, resume, { ...resume, token: "duplicate", at: resume.at + 1 }]);
+  assert.deepEqual(restored.items, [{ ...first, updatedAt: resume.at }]);
+  assert.deepEqual(restored.stopped, []);
+  assert.deepEqual(restored.conflicts, ["duplicate"]);
+  const closed = { ...first, state: "done", updatedAt: 100, closedAt: 100,
+    versions: first.versions.map(v => ({ ...v, acceptedAt: 100 })) };
+  const rejected = journal.replayTasks([taskEvent("closed", null, closed), taskEvent("remove", closed, null), resume]);
+  assert.deepEqual(rejected.items, [closed]);
+  assert.deepEqual(rejected.stopped, []);
+  assert.equal(journal.validStop({ ...closed, stoppedAt: 101 }), false);
+});
+
+for (const mode of ["browser", "journal", "indexed"]) {
+  test(mode + " Track restores one chat's card across reloads, retaining every version and assignment", async t => {
+    const d = fixture(t), b = browser(d, mode !== "browser"), { ctx, api, model } = b;
+    const old = card("old", 200, "active");
+    const target = { ...card("target", 600, "ask"), title: old.title, note: "check",
+      versions: Array.from({ length: 12 }, (_, i) => card("v" + i, i + 60, "active").versions[0]),
+      runId: "run", runs: [{ id: "run", at: 250, version: 12, nodes: [{ id: "child", status: "done" }] }] };
+    const other = card("elsewhere", 800, "active", "second");
+    const work = [old, target, other];
+    if (mode === "browser") api.store(b.key, work);
+    else {
+      work.forEach(item => d.put(item));
+      if (mode === "indexed") d.put(card("closed", 100));
+      d.store.maintain();
+      await b.bridge.stopped(ctx);
+    }
+    for (const item of work) model.change(ctx, item, "remove");
+    await new Promise(resolve => setImmediate(resolve));
+    d.store.maintain();
+    assert.deepEqual(model.tasks(ctx), []);
+    assert.equal(d.store.select({ mode: "all", id: target.id }).total, 0);
+    const reopened = b.connect();
+    const stops = await reopened.stopped(ctx);
+    assert.deepEqual(new Set(stops.map(s => s.id)), new Set([old.id, target.id]));
+    const snapshot = stops.find(s => s.id === target.id);
+    ctx.thread.id = "second";
+    assert.deepEqual((await reopened.stopped(ctx)).map(s => s.id), [other.id]);
+    await assert.rejects(reopened.resume(ctx, snapshot));
+    ctx.thread.id = "chat";
+    b.messages.push({ id: "unrelated", role: "assistant", createdAt: 800, text: "ignore" });
+    const restored = await reopened.resume(ctx, snapshot);
+    assert.ok(restored.updatedAt > snapshot.stoppedAt);
+    assert.deepEqual(restored, { ...target, updatedAt: restored.updatedAt });
+    assert.deepEqual(model.tasks(ctx), [restored]);
+    await assert.rejects(reopened.resume(ctx, snapshot));
+    d.store.maintain();
+    assert.deepEqual((await b.connect().stopped(ctx)).map(s => s.id), [old.id]);
+    if (mode !== "browser") {
+      assert.deepEqual(taskStore(d.root).select({ thread: "chat", reply: "v11-message" }).tasks, [restored]);
+      assert.equal(taskStore(d.root).select({ thread: "chat", reply: "unrelated" }).total, 0);
+    }
+    model.change(ctx, restored, "remove");
+    await new Promise(resolve => setImmediate(resolve));
+    await assert.rejects(b.connect().resume(ctx, snapshot));
+    assert.equal(model.tasks(ctx).length, 0);
+  });
+}
+
+function legacyCheckpoint(d, events) {
+  // The old server acknowledges events in packs but leaves a null card.
+  const data = require("node:zlib").gzipSync(JSON.stringify(events));
+  const db = d.db(), head = d.read();
+  try {
+    head.seq = db.prepare("INSERT INTO packs(hash,data) VALUES (?,?)")
+      .run(createHash("sha256").update(data).digest("hex"), data).lastInsertRowid;
+    for (const event of events) db.prepare("INSERT INTO receipts VALUES(?,?)").run(event.token, head.seq);
+    delete head.stopped;
+    fs.writeFileSync(path.join(d.root, "tasks.json"), JSON.stringify(head));
+  } finally { db.close(); }
+}
+
+for (const mode of ["batch", "split", "archived"]) {
+  test("a legacy checkpoint preserves acceptance after resuming a card, " + mode, async t => {
+    const d = fixture(t);
+    const task = card("restored", 100, "check");
+    d.put(task);
+    const stop = d.put(null, task);
+    fs.writeFileSync(d.file(stop.token), JSON.stringify({ ...stop, at: 200 }));
+    d.put(card("done", 300));
+    d.store.maintain();
+    const b = browser(d, true);
+    const [snapshot] = await b.bridge.stopped(b.ctx);
+    const at = Date.now() - (mode === "archived" ? retention : 0) - 50;
+    const resume = { ...journal.resumeEvent("resume", snapshot), at: at - 1 };
+    const closed = { ...task, state: "done", updatedAt: at, closedAt: at,
+      versions: task.versions.map(v => ({ ...v, acceptedAt: at })) };
+    const accept = taskEvent("accept", { ...task, updatedAt: resume.at }, closed);
+    if (mode === "split") {
+      legacyCheckpoint(d, [resume]);
+      fs.writeFileSync(d.file(accept.token), JSON.stringify({ ...accept, spool: 2 }));
+    } else legacyCheckpoint(d, [resume, accept]);
+    const store = taskStore(d.root);
+    const list = mode === "archived" ? "archived" : "accepted";
+    assert.deepEqual(store.select({ mode: list, thread: "chat", reply: task.versions[0].id }).tasks, [closed]);
+    assert.deepEqual(store.select({}).tasks, []);
+    const reopened = b.connect();
+    assert.deepEqual(await reopened.stopped(b.ctx), []);
+    const archived = await reopened.history(b.ctx);
+    assert.equal(archived.some(t => t.id === task.id), mode === "archived");
+    await assert.rejects(reopened.resume(b.ctx, snapshot));
+  });
+}
+
+test("a legacy publisher cannot lose an explicit resume or turn another stopped card into a live one", async t => {
+  const d = fixture(t);
+  const task = card("original", 12, "active");
+  const hidden = card("hidden", 30, "ask");
+  for (const entry of [task, hidden]) {
+    d.put(entry);
+    d.put(null, entry);
+  }
+  d.put(card("done", 100));
+  d.store.maintain();
+  const b = browser(d, true);
+  const snapshot = (await b.bridge.stopped(b.ctx)).find(t => t.id === task.id);
+  const event = journal.resumeEvent("resume", snapshot);
+  legacyCheckpoint(d, [event]);
+  const restored = taskStore(d.root).select({ thread: "chat", reply: task.versions[0].id });
+  assert.deepEqual(restored.tasks, [{ ...task, updatedAt: event.at }]);
+  assert.deepEqual((await b.connect().stopped(b.ctx)).map(t => t.id), [hidden.id]);
+  assert.equal(d.store.select({mode: "archived"}).total, 1);
+  const index = d.read();
+  taskStore(d.root).maintain();
+  assert.deepEqual(d.read(), index);
+});
+
+test("a pending delivery cannot add a version after stop and resume, even across a checkpoint", async t => {
+  const d = fixture(t), original = card("deliver", 123, "active");
+  d.put(original);
+  d.put(card("done", 300));
+  d.store.maintain();
+  let ready = false;
+  const service = taskService({ root: d.root, thread: "chat", context() {},
+    verify() { return ready && { reply: { id: "late", rev: "late", at: Date.now(), acceptedAt: null } }; } });
+  service.update({ id: original.id, revision: original.updatedAt, state: "deliver" },
+    { run: { id: "late-run" }, active: { title: "Demo" } });
+  const b = browser(d, true);
+  await b.bridge.stopped(b.ctx);
+  b.model.change(b.ctx, original, "remove");
+  await new Promise(resolve => setImmediate(resolve));
+  d.store.maintain();
+  const [snapshot] = await b.bridge.stopped(b.ctx);
+  const restored = await b.bridge.resume(b.ctx, snapshot);
+  ready = true;
+  const result = service.list({});
+  assert.equal(result.tasks.length, 1);
+  assert.equal(result.tasks[0].revision, restored.updatedAt);
+  assert.equal(result.tasks[0].versions, 1);
+  assert.equal(d.store.select({ thread: "chat", reply: "late" }).total, 0);
+});
+
+for (const timing of ["journal", "indexed", "single checkpoint"]) {
+  test(timing + " resuming the fourth stop does not bring back a card pushed out of the menu", async t => {
+    const d = fixture(t), b = browser(d, true);
+    if (timing !== "journal") {
+      d.put(card("closed", 100));
+      d.store.maintain();
+    }
+    for (let i = 1; i <= 4; i++) {
+      const item = card("stop" + i, i, "active");
+      d.put(item);
+      const stop = d.put(null, item);
+      fs.writeFileSync(d.file(stop.token), JSON.stringify({ ...stop, at: 1000 + i }));
+      if (timing === "indexed") d.store.maintain();
+    }
+    const choices = await b.bridge.stopped(b.ctx);
+    assert.deepEqual(choices.map(t => t.id), ["stop4", "stop3", "stop2"]);
+    const restored = await b.bridge.resume(b.ctx, choices[0]);
+    const remaining = async () => (await b.connect().stopped(b.ctx)).map(t => t.id);
+    assert.deepEqual(await remaining(), ["stop3", "stop2"]);
+    if (timing === "journal") d.put(card("closed", 100));
+    d.store.maintain();
+    assert.deepEqual(await remaining(), ["stop3", "stop2"]);
+    // Force a legacy checkpoint rebuild after the latest card is already live.
+    const head = d.read();
+    delete head.stopped;
+    fs.writeFileSync(path.join(d.root, "tasks.json"), JSON.stringify(head));
+    taskStore(d.root).maintain();
+    assert.deepEqual(await remaining(), ["stop3", "stop2"]);
+    assert.deepEqual(d.store.select({}).tasks, [restored]);
+  });
+}
+
+test("indexed stops migrate once, use a bounded per-chat page and never appear in normal reads", async t => {
+  const d = fixture(t);
+  for (let i = 0; i < 100; i++) {
+    const task = card("id" + i, 200 - i, "active", i === 99 ? "second" : "chat");
+    d.put(task);
+    const remove = d.put(null, task);
+    fs.writeFileSync(d.file(remove.token), JSON.stringify({ ...remove, at: 1000 + i }));
+  }
+  d.put(card("active", 300, "active"));
+  d.store.maintain();
+  // Recreate a checkpoint from the version which only retained tombstones.
+  const db = d.db();
+  try { db.exec("DROP TABLE stopped"); } finally { db.close(); }
+  const previous = d.read();
+  delete previous.stopped;
+  fs.writeFileSync(path.join(d.root, "tasks.json"), JSON.stringify(previous));
+  taskStore(d.root).maintain();
+  const head = d.read();
+  assert.deepEqual(Object.keys(head.stopped).sort(), ["chat", "second"]);
+  assert.equal(head.stopped.chat.length, 1);
+  const { bridge, reads, ctx } = browser(d, true);
+  await bridge.history(ctx);
+  assert.ok(!reads.includes(head.stopped.chat[0] + ".json"));
+  const choices = await bridge.stopped(ctx);
+  assert.deepEqual(choices.map(t => t.id), ["id98", "id97", "id96"]);
+  assert.ok(!reads.includes(head.stopped.second[0] + ".json"));
+  assert.ok(reads.includes(head.stopped.chat[0] + ".json"));
+  assert.equal(d.store.select({}).total, 1);
+  const task = card("active", 300, "active");
+  d.put({ ...task, updatedAt: 1700 }, task, "agent");
+  taskStore(d.root).maintain();
+  assert.deepEqual(d.read().stopped, head.stopped);
+  const data = path.join(d.root, "views", head.stopped.chat[0] + ".json");
+  fs.writeFileSync(data, "{}");
+  await assert.rejects(bridge.stopped(ctx), /unavailable/);
+  assert.equal(d.store.select({}).total, 1);
+  assert.deepEqual(await bridge.history(ctx), []);
+});
+
 test("browser archive is lazy, releases history, keeps closed cards read-only and allows new tasks", async t => {
   const d = fixture(t);
   for (let i = 0; i < 80; i++) d.put(card("card" + i, 1000 + i));
@@ -232,7 +471,7 @@ test("browser archive is lazy, releases history, keeps closed cards read-only an
   const linked = model.change(ctx, { title: old.title, state: "check" }, "create", updated);
   assert.notEqual(linked.id, old.id);
   assert.equal(model.count(), 0);
-  const accepted = model.change(ctx, linked, "accept");
+  const accepted = model.change(ctx, linked, "accept", model.confirmation(linked));
   assert.equal(model.count(), 0);
   await new Promise(resolve => setImmediate(resolve));
   d.store.maintain();

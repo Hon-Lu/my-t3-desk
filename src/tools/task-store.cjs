@@ -5,7 +5,7 @@ const path = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
 const { gzipSync, gunzipSync } = require("node:zlib");
 const { DatabaseSync } = require("node:sqlite");
-const { acceptedAt, archived, retention, replayTasks, validTask, shard, matches } = require("../agents/journal.cjs");
+const { acceptedAt, archived, retention, replayTasks, validTask, recentStops, shard, matches } = require("../agents/journal.cjs");
 
 const sum = bytes => createHash("sha256").update(bytes).digest("hex");
 const pack = value => gzipSync(JSON.stringify(value), { level: 6 });
@@ -81,8 +81,64 @@ function taskStore(root) {
         ));
       }
       if (db.prepare("PRAGMA user_version").get().user_version !== 1) throw Error("Unsupported task database");
+      db.exec("CREATE TABLE IF NOT EXISTS stopped(thread TEXT PRIMARY KEY, data BLOB NOT NULL, dirty INTEGER NOT NULL) WITHOUT ROWID");
       return db;
     } catch (e) { db.close(); throw e; }
+  }
+
+  // Legacy checkpoints have tombstones but no stopped pages. An already-running
+  // pre-upgrade MCP process can still publish one after the first migration.
+  function indexStops(db) {
+    const ids = new Set(db.prepare("SELECT id FROM cards WHERE data IS NULL").all().map(r => r.id));
+    if (!ids.size) return;
+    function* history() {
+      for (const { hash, data } of db.prepare("SELECT hash,data FROM packs ORDER BY seq").iterate()) {
+        if (sum(data) !== hash) throw Error("Task history checksum mismatch");
+        yield* unpack(data);
+      }
+    }
+    const events = [], resumed = new Set();
+    for (const event of history()) {
+      if (ids.has(event.id)) events.push(event);
+      else if (event.resume && event.by === "user") resumed.add(event.id);
+    }
+    // A now-live card may have displaced an older one before it was resumed.
+    // Only a legacy rebuild with such receipts needs their original records.
+    if (resumed.size) for (const event of history()) if (resumed.has(event.id)) events.push(event);
+    const { items, stopped, conflicts } = replayTasks(events);
+    // Older writers pack the new user receipt but ignore its resume operation.
+    // Only a verified explicit resume may replace a tombstone, never an import.
+    const rejected = new Set(conflicts);
+    const restored = new Set(), accepted = new Set();
+    for (const e of events) {
+      if (e.by !== "user" || rejected.has(e.token)) continue;
+      if (e.resume) restored.add(e.id);
+      if (e.task?.closedAt != null) accepted.add(e.id);
+    }
+    const save = db.prepare("UPDATE cards SET thread=?,updated=?,accepted=?,data=? WHERE id=? AND data IS NULL");
+    const dirty = db.prepare("INSERT OR IGNORE INTO dirty VALUES (?)");
+    const link = db.prepare("INSERT OR IGNORE INTO links VALUES (?,?,?)");
+    for (const task of items) {
+      // The user may already have accepted the restored card in the same batch.
+      // Publish the final state directly, never reopen that accepted card.
+      if (!ids.has(task.id) || !restored.has(task.id) || (task.state === "done" && !accepted.has(task.id))) continue;
+      save.run(task.threadId, task.updatedAt, acceptedAt(task), pack(task), task.id);
+      if (task.state === "done") dirty.run(shard(task.id));
+      for (const v of task.versions) link.run(task.threadId, v.id, task.id);
+    }
+    db.exec("DELETE FROM stopped");
+    const byThread = new Map();
+    for (const task of stopped) {
+      if (!ids.has(task.id)) continue;
+      if (!byThread.has(task.threadId)) byThread.set(task.threadId, []);
+      byThread.get(task.threadId).push(task);
+    }
+    saveStops(db, byThread);
+  }
+
+  function saveStops(db, byThread) {
+    const save = db.prepare("INSERT OR REPLACE INTO stopped VALUES (?,?,1)");
+    for (const [thread, tasks] of byThread) save.run(thread, pack(recentStops(tasks, thread)));
   }
 
   function ingest(db, events, now) {
@@ -102,17 +158,39 @@ function taskStore(root) {
     const dirty = db.prepare("INSERT OR IGNORE INTO dirty VALUES (?)");
     const link = db.prepare("INSERT OR IGNORE INTO links VALUES (?,?,?)");
     const unlink = db.prepare("DELETE FROM links WHERE thread=? AND reply=? AND id=?");
-    const changes = new Map();
+    const changes = new Map(), stops = new Map();
+    function forThread(thread) {
+      if (!stops.has(thread)) {
+        const row = db.prepare("SELECT data FROM stopped WHERE thread=?").get(thread);
+        stops.set(thread, row ? unpack(row.data) : []);
+      }
+      return stops.get(thread);
+    }
     for (const event of input) {
       if (!changes.has(event.id)) changes.set(event.id, []);
       changes.get(event.id).push(event);
     }
+    // Stop and resume ordering is shared by all cards in a chat. Replay the
+    // batch together, loading only touched cards and explicitly affected menus.
+    const prior = new Map(), pending = [];
     for (const [id, list] of changes) {
       const row = find.get(id);
-      if (row && !row.data) continue; // Never resurrect a stopped card on retry.
-      const previous = row && unpack(row.data);
-      const [task] = replayTasks(list, previous ? [previous] : []).items;
-      if (task === previous && (task || !list.some(e => e.task === null))) continue;
+      if (row && !row.data && !list.some(e => e.resume && e.by === "user" &&
+          typeof e.threadId === "string" && forThread(e.threadId).some(t => t.id === id))) {
+        changes.delete(id); // A retry or import cannot restore a tombstone.
+        continue;
+      }
+      if (row?.data) prior.set(id, unpack(row.data));
+      for (const e of list) {
+        if (e.task === null && e.by === "user" && typeof e.threadId === "string") forThread(e.threadId);
+        pending.push(e);
+      }
+    }
+    const { items, stopped } = replayTasks(pending, [...prior.values()], [...stops.values()].flat());
+    const updated = new Map(items.map(task => [task.id, task]));
+    for (const [id, list] of changes) {
+      const previous = prior.get(id), task = updated.get(id);
+      if (task === previous && (task || !list.some(e => e.task === null && !e.resume))) continue;
       const bucket = shard(id);
       if (previous) {
         const keep = new Set(task?.versions.map(v => v.id));
@@ -122,6 +200,11 @@ function taskStore(root) {
       if (task) save.run(id, task.threadId, task.updatedAt, acceptedAt(task), bucket, pack(task));
       else if (previous || list.some(e => e.task === null)) save.run(id, null, null, null, bucket, null);
       if (archived(task, now) || archived(previous, now)) dirty.run(bucket);
+    }
+    if (stops.size) {
+      for (const thread of stops.keys()) stops.set(thread, []);
+      for (const task of stopped) stops.get(task.threadId).push(task);
+      saveStops(db, stops);
     }
   }
 
@@ -184,10 +267,11 @@ function taskStore(root) {
     try { old = JSON.parse(fs.readFileSync(head, "utf8")); }
     catch (err) { if (err.code !== "ENOENT" && !(err instanceof SyntaxError)) throw err; }
     const seq = db.prepare("SELECT coalesce(max(seq),0) AS n FROM packs").get().n;
-    if (old?.format === 1 && old.seq === seq && old.cutoff <= cutoff &&
+    if (old?.format === 1 && old.stopped && old.seq === seq && old.cutoff <= cutoff &&
         (old.next == null || old.next > now)) return;
     fs.mkdirSync(view, { recursive: true });
     const full = old?.format !== 1 || old.cutoff > cutoff || old.seq > seq;
+    if (!old?.stopped) indexStops(db);
     const cold = full ? {} : { ...old.cold };
     const changed = db.prepare("SELECT bucket FROM dirty UNION SELECT DISTINCT bucket FROM cards WHERE accepted>? AND accepted<=?")
       .all(full ? -1 : old.cutoff, cutoff);
@@ -197,16 +281,23 @@ function taskStore(root) {
       if (result.length) cold[bucket] = result;
       else delete cold[bucket];
     }
+    const stopped = Object.assign(Object.create(null), full ? null : old.stopped);
+    const dirtyStops = db.prepare("SELECT thread,data FROM stopped" + (full || !old.stopped ? "" : " WHERE dirty=1"));
+    for (const { thread, data } of dirtyStops.iterate()) {
+      const result = pages(unpack(data).map(task => ({ data: pack(task) })));
+      if (result.length) stopped[thread] = result;
+      else delete stopped[thread];
+    }
     const live = pages(db.prepare("SELECT data FROM cards WHERE data IS NOT NULL AND (accepted IS NULL OR accepted>?) ORDER BY updated DESC,id").iterate(cutoff));
     const next = db.prepare("SELECT min(accepted) AS n FROM cards WHERE accepted>?").get(cutoff).n;
     const total = db.prepare("SELECT count(*) AS n FROM cards WHERE accepted<=?").get(cutoff).n;
     write(head, JSON.stringify({ format: 1, seq, cutoff, next: next == null ? null : next + retention,
-      live, cold, total, revision: randomUUID() }));
-    db.exec("DELETE FROM dirty");
+      live, cold, stopped, total, revision: randomUUID() }));
+    db.exec("DELETE FROM dirty; UPDATE stopped SET dirty=0 WHERE dirty=1");
     // These are disposable web cache pages, never journal records.
     if (!full) {
-      const keep = new Set([...live, ...Object.values(cold).flat()]);
-      for (const id of [...old.live, ...Object.values(old.cold).flat()]) {
+      const keep = new Set([...live, ...Object.values(cold).flat(), ...Object.values(stopped).flat()]);
+      for (const id of [...old.live, ...Object.values(old.cold).flat(), ...Object.values(old.stopped || {}).flat()]) {
         if (/^[a-f0-9]{64}$/.test(id) && !keep.has(id))
           fs.rmSync(path.join(view, id + ".json"), { force: true });
       }
@@ -242,7 +333,7 @@ function taskStore(root) {
       if (!due) {
         try {
           const current = JSON.parse(fs.readFileSync(head, "utf8"));
-          due = current.format !== 1 || current.cutoff > now - retention ||
+          due = current.format !== 1 || !current.stopped || current.cutoff > now - retention ||
             (current.next != null && current.next <= now) ||
             current.seq !== db.prepare("SELECT coalesce(max(seq),0) AS n FROM packs").get().n;
         } catch { due = true; }

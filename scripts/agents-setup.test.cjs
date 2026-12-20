@@ -119,6 +119,17 @@ test("all six pixel portraits are local, unique and resilient to unknown avatar 
   for (const invalid of [99, -1, "constructor", null]) assert.equal(avatar(invalid), images[0]);
 });
 
+test("new and existing agents need no tools checkbox, while file edits still require consent", () => {
+  for (const locale of ["en", "zh"]) {
+    for (const edit of [false, true]) {
+      const html = setupTemplate(edit, [], setupLanguage(locale));
+      assert.doesNotMatch(html, /mta-tools|track tasks and look up native memory|跟踪任务和查阅原生记忆/);
+      assert.match(html, /type="checkbox" id="mta-confirm"/);
+      assert.match(html, /id="mta-options"/);
+    }
+  }
+});
+
 test("setup dialog localizes controls, previews and accessible names without translating projects", () => {
   const projects = [{ name: "New agent <test>", path: "D:/Code/Project notes" }];
   const english = setupTemplate(false, projects);
@@ -174,6 +185,8 @@ test("sidebar preview distinguishes a new agent's main draft from the real chat 
     railIcon: (name) => ({ outerHTML: `<svg class="mta-i-${name}"></svg>` }),
     age: (time) => time === "then" ? "4h" : "now",
     activeId: () => "one",
+    signalBadge: (signal) => signal ? { outerHTML: '<span data-signal="' + signal.kind + '"></span>' } : null,
+    signalSummary: (chats) => ({ outerHTML: '<span class="mta-signals">' + chats.length + '</span>' }),
   };
   const data = { name: "Release <bot>", avatar: 0, provider: "codex", count: 1 };
   const t = setupLanguage("en");
@@ -187,10 +200,10 @@ test("sidebar preview distinguishes a new agent's main draft from the real chat 
   assert.match(initial, /aria-current="page"/);
   const agent = { main: "one" };
   const others = [{ id: "two", provider: "codex", title: "Second draft", draftId: "id" }];
-  const chats = [...others, { id: "one", provider: "claude", title: "Debug <img>", time: "then", pending: true }];
+  const chats = [...others, { id: "one", provider: "claude", title: "Debug <img>", time: "then", signal: { kind: "input" } }];
   const current = sidebarPreview(api, t, data, agent, chats);
   assert.match(current, /mta-i-claude/);
-  assert.match(current, /Debug &lt;img&gt;.*>!<.*>main<.*>4h</);
+  assert.match(current, /Debug &lt;img&gt;.*data-signal="input".*>main<.*>4h</);
   assert.doesNotMatch(current, /Draft|Second draft|New chat|mta-i-codex|<img>/);
   const archived = sidebarPreview(api, t, data, agent, others);
   assert.match(archived, /Second draft.*>Draft</);
@@ -198,6 +211,7 @@ test("sidebar preview distinguishes a new agent's main draft from the real chat 
   assert.doesNotMatch(sidebarPreview(api, t, data, agent, []), /mta-chats|New chat/);
   const folded = sidebarPreview(api, t, data, { ...agent, fold: true }, chats);
   assert.match(folded, /-rotate-90/);
+  assert.match(folded, /mta-signals">2</);
   assert.doesNotMatch(folded, /mta-chats/);
   const zh = sidebarPreview(api, setupLanguage("zh"), { ...data, name: "", count: 2 }, null, []);
   assert.match(zh, /新建智能体.*2 个项目/);

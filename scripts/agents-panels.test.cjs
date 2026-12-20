@@ -117,7 +117,7 @@ test("bookmark only completed replies and close the whole task permanently", () 
   const task = model.change(ctx, input, "create", first);
   assert.equal(model.count(), 0);
   assert.throws(() => model.change(ctx, input, "create", first), /already tracked/);
-  const done = model.change(ctx, task, "accept");
+  const done = model.change(ctx, task, "accept", model.confirmation(task));
   assert.equal(model.count(), 0);
   messages.splice(1, 1, second);
   assert.equal(model.count(), 0);
@@ -133,14 +133,16 @@ test("bookmark only completed replies and close the whole task permanently", () 
   assert.doesNotMatch(JSON.stringify([...storage]), /First response|Second response|Request/);
 });
 
-test("refuse stale acceptance when messages have changed or been unloaded", () => {
+test("acceptance needs explicit confirmation and a new delivery invalidates it", () => {
   const { model, ctx, messages } = fixture();
   const task = model.change(ctx, input, "create", first);
-  assert.throws(() => model.change(ctx, task, "accept"), /source reply/);
+  const key = model.confirmation(task);
+  assert.throws(() => model.change(ctx, task, "accept"), /Confirm/);
   const replacement = { ...first, text: "Edited" };
   messages.push(replacement);
-  assert.throws(() => model.change(ctx, task, "accept"), /source reply/);
+  assert.equal(model.reply(task), null);
   const updated = model.change(ctx, task, "link", replacement);
+  assert.throws(() => model.change(ctx, updated, "accept", key), /Confirm/);
   assert.equal(model.reply(updated).text, "Edited");
   assert.equal(updated.versions.length, 2);
 });
@@ -186,7 +188,7 @@ test("support lightweight manual tracking and explicit decision follow-up", () =
   const active = model.change(ctx, ask, "active");
   assert.equal(model.count(), 0);
   assert.equal(model.phase(active), "replied");
-  assert.equal(model.change(ctx, active, "accept").state, "done");
+  assert.equal(model.change(ctx, active, "accept", model.confirmation(active)).state, "done");
   ctx.thread = null;
   assert.throws(() => model.change(ctx, input, "create"), /Open an agent chat/);
   assert.equal(model.latest(null), null);
@@ -223,7 +225,7 @@ test("task states, source titles and memory receipts survive a language switch",
   locale = "en";
   assert.throws(() => model.change(ctx, input, "create", first), /already tracked/);
   assert.equal(model.memoryIndex(ctx, sources).rows[0].unread, false);
-  const done = model.change(ctx, handoff, "accept");
+  const done = model.change(ctx, handoff, "accept", model.confirmation(handoff));
   assert.equal(done.state, "done");
   assert.equal(done.title, "Accepted");
   assert.equal(model.reply(done).text, first.text);
@@ -519,7 +521,7 @@ test("opening previous versions fetches missing excerpts before a reply body is 
   assert.equal(requests.length, 0);
   host.find(input.title).click();
   assert.match(host.textContent, /Loading original reply/);
-  assert(!host.find("Accept task…"));
+  assert(host.find("Accept task…"));
   await settle();
   assert.deepEqual(requests, [["earlier", { threadId: "chat", throughEntryId: "r2", detach: true }, "local"]]);
   assert(host.find("Accept task…"));
@@ -567,7 +569,7 @@ test("closed rows use verified timeline excerpts without starting a lookup or tr
   assert.equal(listeners.size, 0);
 });
 
-test("a cold source chat waits for native history, reuses the restored page and validates at acceptance", async t => {
+test("a cold source chat reuses native history without treating edited text as a delivery", async t => {
   const { host, api, model, ctx, task, messages, atoms, publish, open, settle } = historyDock(t);
   ctx.thread = { ...ctx.thread, id: "another" };
   ctx.threads.push(ctx.thread);
@@ -597,8 +599,11 @@ test("a cold source chat waits for native history, reuses the restored page and 
   assert.equal(calls.length, 1);
   assert.match(host.textContent, /Second response.*First response/);
   assert(host.find("Accept task…"));
+  const key = model.confirmation(task);
   messages[1] = { ...second, text: "Changed" };
-  assert.throws(() => model.change(ctx, task, "accept"), /source reply/);
+  assert.equal(model.reply(task), null);
+  const done = model.change(ctx, task, "accept", key);
+  assert.equal(done.versions.at(-1).rev, task.versions.at(-1).rev);
 });
 
 test("already loaded timeline replies must still be local, completed, current and unchanged", async t => {
@@ -623,8 +628,8 @@ test("already loaded timeline replies must still be local, completed, current an
   atoms.full.projection.runs = [{ id: "work", status: "rolled_back" }];
   publish();
   await settle();
-  assert(!host.find("Accept task…"));
-  assert.throws(() => model.change(ctx, task, "accept"), /source reply/);
+  assert.equal(model.reply(task), null);
+  assert(host.find("Accept task…"));
   assert.equal(requests.length, 0);
 });
 
@@ -665,7 +670,7 @@ test("missing history settles without polling, and a source outside this agent c
   await settle();
   assert.equal(calls, 1);
   assert.doesNotMatch(host.textContent, /Loading original reply/);
-  assert(!host.find("Accept task…"));
+  assert(host.find("Accept task…"));
   rows.push(row(second));
   atoms.history.hasMoreHistory = false;
   publish();
@@ -893,6 +898,136 @@ test("ordinary chat is opt-in and an unverified delivery asks for a reply instea
   assert(host.find("Accept task…"));
 });
 
+test("only a task's main button drags a reference into the current draft, even after its chat closed", async t => {
+  const { ctx, model, api, host, actions, show } = dock(t);
+  const card = model.change(ctx, input, "create", first);
+  const working = model.change(ctx, { title: "In progress" }, "create");
+  const refs = [];
+  let drop;
+  api.startTaskDrag = (_, task, insert) => { drop = insert; };
+  api.reference = async (text, target) => { refs.push([text, target]); };
+  ctx.thread = { ...ctx.thread, id: "other", title: "Current" };
+  ctx.threads = [ctx.thread];
+  show("tasks");
+  host.find("Accept task…").dispatchEvent(new Event("pointerdown"));
+  assert.equal(drop, undefined);
+  host.find(card.title).dispatchEvent(new Event("pointerdown"));
+  assert(drop());
+  assert.deepEqual(refs, [[`[Task · v1] “Test delivery” (from “Friday checks”)`, "other"]]);
+  assert(!host.find("Task details"));
+  assert.deepEqual(actions, []);
+  assert.deepEqual(model.tasks(ctx), [working, card]);
+  ctx.thread.id = "changed";
+  assert(!drop());
+  ctx.thread.id = "other";
+  model.change(ctx, card, "accept", model.confirmation(card));
+  assert(!drop());
+  host.find("Accepted").click();
+  host.find(card.title).dispatchEvent(new Event("pointerdown"));
+  assert(drop());
+  assert.deepEqual(refs[1], refs[0]);
+  host.find("Working").click();
+  host.find(working.title).dispatchEvent(new Event("pointerdown"));
+  assert(drop());
+  assert.deepEqual(refs[2], [`[Task] “In progress” (from “Friday checks”)`, "other"]);
+  model.change(ctx, working, "remove");
+  assert(!drop());
+  assert.equal(refs.length, 3);
+});
+
+test("dragging from the loaded archive cites its snapshot without reopening the task", async t => {
+  const { ctx, model, host, api, show } = dock(t);
+  const closed = { id: "old", title: "Read only", state: "done", updatedAt: 2, closedAt: 2,
+    threadId: "closed", threadTitle: "Past", versions: [{ id: "m", rev: "r", at: 1, acceptedAt: 2 }] };
+  let drop, ref, reads = 0;
+  api.startTaskDrag = (_, task, insert) => { drop = insert; };
+  api.reference = async (text, id) => { ref = [text, id]; };
+  api.taskHistory = {
+    version: () => 1, release() {}, history: async () => { reads++; return [closed]; },
+    archivedTask: (_, id) => id === closed.id ? closed : undefined,
+  };
+  show("tasks");
+  host.find("Accepted").click();
+  host.find("Archived tasks").click();
+  await new Promise(resolve => setImmediate(resolve));
+  host.find(closed.title).dispatchEvent(new Event("pointerdown"));
+  assert(drop());
+  assert.deepEqual(ref, ["[Task · v1] “Read only” (from “Past”)", ctx.thread.id]);
+  assert.equal(reads, 1);
+  assert.deepEqual(model.tasks(ctx), []);
+  assert(!host.find("Accept task…"));
+});
+
+test("a drop in the original chat uses the same label as @ and a blocked composer reports the error", async t => {
+  const { model, ctx, api, host, actions, show } = dock(t);
+  const card = model.change(ctx, input, "create", first);
+  let drop;
+  api.startTaskDrag = (_, task, insert) => { drop = insert; };
+  api.reference = async (text, id) => {
+    assert.equal(text, "[Task · v1] “Test delivery”");
+    assert.equal(id, ctx.thread.id);
+    throw Error("Composer unavailable");
+  };
+  show("tasks");
+  host.find(card.title).dispatchEvent(new Event("pointerdown"));
+  assert(drop());
+  await Promise.resolve();
+  assert.deepEqual(actions, ["Composer unavailable"]);
+  assert.deepEqual(model.tasks(ctx), [card]);
+});
+
+test("Inbox opens the named chat separately from task details and the @ follow-up draft", async t => {
+  const { ctx, messages, model, show, host, api, actions } = dock(t);
+  messages.push(first);
+  model.change(ctx, input, "create", first);
+  ctx.threads = [{ ...ctx.thread, title: "Renamed chat" }];
+  ctx.thread = { ...ctx.thread, id: "other" };
+  const opened = [], references = [];
+  api.openThread = async id => opened.push(id);
+  api.reference = async (text, id) => references.push({ text, id });
+  show("tasks");
+  const chat = host.find("mta-p-card-chat");
+  assert.equal(chat.tag, "button");
+  assert.equal(chat.textContent, "Renamed chat");
+  assert.match(chat["aria-label"], /Open original chat.*Renamed chat/);
+  assert.equal(chat.find("svg")["aria-hidden"], "true");
+  assert.equal(host.find(input.title).contains(chat), false);
+  chat.click();
+  await Promise.resolve();
+  assert.deepEqual(opened, ["chat"]);
+  assert.deepEqual(actions, ["chat"]);
+  assert.deepEqual(references, []);
+  host.find("Follow up in original chat").click();
+  await Promise.resolve();
+  assert.deepEqual(references, [{ text: "[Task · v1] “Test delivery”", id: "chat" }]);
+  host.find(input.title).click();
+  assert(host.find("Task details"));
+  assert.deepEqual(opened, ["chat"]);
+});
+
+test("a Working card can return to the same chat without a reference and stays usable after a failed jump", async t => {
+  const { model, ctx, show, host, actions, api } = dock(t);
+  model.change(ctx, input, "create");
+  api.locale = () => "zh";
+  let attempts = 0;
+  api.openThread = async id => {
+    assert.equal(id, ctx.thread.id);
+    if (++attempts === 1) throw Error("Chat unavailable");
+  };
+  show("tasks");
+  host.find("工作中").click();
+  const chat = host.find("mta-p-card-chat");
+  assert.match(chat.title, /打开原对话.*Friday checks/);
+  chat.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(actions, ["Chat unavailable"]);
+  chat.click();
+  chat.click();
+  await Promise.resolve();
+  assert.equal(attempts, 2);
+  assert.deepEqual(actions, ["Chat unavailable", "chat"]);
+});
+
 test("Inbox prioritizes requests, lets both replies close directly, and still requires confirmation", t => {
   const { ctx, messages, model, show, host, api } = dock(t);
   messages.push(first, second);
@@ -906,6 +1041,7 @@ test("Inbox prioritizes requests, lets both replies close directly, and still re
   assert.match(host.textContent, /Inbox3.*Needs you.*Question.*Replied/);
   assert.doesNotMatch(host.textContent, /Ready for review|Set aside/);
   assert.equal(host.querySelectorAll(".mta-p-accept").length, 2);
+  assert.equal(host.querySelectorAll(".mta-p-card-chat").length, 3);
   assert.equal(model.count(), 1);
   host.find("Accept task…").click();
   assert(host.find("Accept and close"));
@@ -919,11 +1055,129 @@ test("Inbox prioritizes requests, lets both replies close directly, and still re
   assert(!host.find(input.title));
   assert.equal(model.count(), 1);
   host.find("Accepted").click();
+  assert(!host.find("mta-p-card-chat"));
   host.find(input.title).click();
   assert.match(host.textContent, /Accepted.*First response/);
   assert(host.find("Open original chat"));
   for (const key of ["Reopen", "Undo acceptance", "Follow up in chat", "Stop tracking", "Add version…", "Accept task…"])
     assert(!host.find(key), key);
+});
+
+for (const via of ["checkmark", "details"]) {
+  test("a closed chat does not block acceptance via " + via, t => {
+    const { ctx, model, messages, api, host, show, actions } = dock(t);
+    const card = model.change(ctx, model.change(ctx, input, "create", first), "link", { ...second, runId: "run2" });
+    ctx.thread = { ...ctx.thread, id: "other", title: "Current" };
+    ctx.threads = [ctx.thread];
+    api.openThread = api.reference = () => assert.fail("must stay on the current chat");
+    const events = [];
+    api.taskChanged = (_, before, after) => events.push([before, after]);
+    show("tasks");
+    assert(!host.find("mta-p-card-chat"));
+    assert(!host.find("Follow up in original chat"));
+    if (via === "details") host.find(card.title).click();
+    host.find("Accept task…").click();
+    assert(host.find("Accept and close"));
+    assert(!host.find("Open original chat"));
+    assert.match(host.textContent, /Friday checks.*Unavailable/);
+    host.find("Cancel").click();
+    assert.deepEqual(model.tasks(ctx), [card]);
+    assert(!host.find("Follow up in chat"));
+    host.find("Accept task…").click();
+    host.find("Accept and close").click();
+    assert.deepEqual(actions, []);
+    assert.deepEqual(messages, []);
+    const [saved] = model.tasks(ctx);
+    assert.deepEqual(events, [[card, saved]]);
+    assert.equal(saved.state, "done");
+    assert.equal(saved.threadId, card.threadId);
+    assert.deepEqual(saved.runs, card.runs);
+    assert.deepEqual(saved.versions, [card.versions[0], { ...card.versions[1], acceptedAt: saved.closedAt }]);
+    host.find("Accepted").click();
+    host.find(card.title).click();
+    assert(!host.find("Accept task…"));
+  });
+}
+
+test("stopped tasks offer the checkmark and a reversible confirmation without visiting the chat", t => {
+  const turn = { id: "paused", status: "interrupted" };
+  const family = { scope: "run", rows: [], main: turn, turn };
+  const activity = { sync() {}, version: 1, read: () => family };
+  const { ctx, model, api, host, show } = dock(t, activity);
+  const card = model.change(ctx, input, "create");
+  api.openThread = api.reference = () => assert.fail("must stay on this chat");
+  show("tasks");
+  assert.match(host.textContent, /Needs you.*Interrupted/);
+  assert.doesNotMatch(host.textContent, /Check the original chat/);
+  host.find("mta-p-accept").click();
+  const actions = host.find("mta-p-actions");
+  assert.match(actions.textContent, /without a delivery.*can’t be reopened/);
+  assert.equal(actions.find("mta-p-note").role, "alert");
+  assert.equal(actions.find("Cancel").parentNode, actions.find("Accept and close").parentNode);
+  assert.doesNotMatch(host.textContent, /Waiting for a linked reply|v0/);
+  host.find("Cancel").click();
+  assert.deepEqual(model.tasks(ctx), [card]);
+  host.find("Accept task…").click();
+  turn.status = "running";
+  activity.version++;
+  show("tasks");
+  assert(!host.find("Accept and close") && !host.find("Accept task…"));
+  turn.status = "failed";
+  activity.version++;
+  show("tasks");
+  assert(!host.find("Accept and close"));
+  host.find("Accept task…").click();
+  host.find("Accept and close").click();
+  assert.equal(model.tasks(ctx)[0].state, "done");
+  assert.deepEqual(model.tasks(ctx)[0].versions, []);
+  host.find("Accepted").click();
+  host.find(card.title).click();
+  assert(!host.find("Accept task…"));
+});
+
+test("a missing chat with no deliveries can be closed explicitly from Working details", t => {
+  const { ctx, model, host, show } = dock(t);
+  const card = model.change(ctx, input, "create");
+  ctx.thread = { ...ctx.thread, id: "other" };
+  ctx.threads = [ctx.thread];
+  show("tasks");
+  host.find("Working").click();
+  assert(!host.find("mta-p-accept"));
+  host.find(card.title).click();
+  assert(!host.find("Open original chat"));
+  assert.match(host.textContent, /Run status unavailable.*still accept/);
+  host.find("Accept task…").click();
+  host.find("Accept and close").click();
+  assert.equal(model.tasks(ctx)[0].state, "done");
+  assert.deepEqual(model.tasks(ctx)[0].versions, []);
+});
+
+test("the archive stays above Track outside the scrolling list and only on Accepted", async t => {
+  const { ctx, api, model, host, messages, show } = dock(t);
+  messages.push(first, second);
+  const card = model.change(ctx, input, "create", first);
+  model.change(ctx, card, "accept", model.confirmation(card));
+  let reads = 0;
+  api.taskHistory = { history: async () => { reads++; return []; }, release() {}, version: () => 1 };
+  show("tasks");
+  assert(!host.find("Archived tasks"));
+  host.find("Accepted").click();
+  const archive = host.find("mta-p-archive");
+  assert.equal(host.find("mta-p-content").nextElementSibling, archive);
+  assert(archive.find("Archived tasks"));
+  assert(archive.nextElementSibling.find("Track latest reply"));
+  host.find(card.title).click();
+  assert(!host.find("Archived tasks"));
+  host.find("Back to list").click();
+  assert.equal(reads, 0);
+  host.find("Archived tasks").click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 1);
+  assert(!archive.find("Archived tasks"));
+  host.find("Back to accepted tasks").click();
+  assert(archive.find("Archived tasks"));
+  host.find("Working").click();
+  assert(!host.find("Archived tasks"));
 });
 
 test("confirmation is cancelled when a follow-up starts and never revives when the run ends", t => {
@@ -1182,7 +1436,7 @@ test("ordinary follow-ups update the reply without adding work rounds or bumping
   assert.deepEqual(saved.versions.map(v => v.id), [first.id]);
 });
 
-test("an unavailable newer reply opens the source instead of confirming the older version", t => {
+test("an unavailable follow-up never creates a version or blocks explicit task closure", t => {
   const activity = { sync() {}, version: 1, read: () => ({
     unverified: true, rows: [], turn: { status: "completed", followup: true },
   }) };
@@ -1191,11 +1445,12 @@ test("an unavailable newer reply opens the source instead of confirming the olde
   const task = model.change(ctx, input, "create", first);
   show("tasks");
   host.find("Accept task…").click();
-  assert.match(host.textContent, /Verify the latest reply/);
-  assert(host.find("mta-p-actions").find("Open original chat"));
-  assert(!host.find("Accept and close"));
-  assert.throws(() => model.change(ctx, task, "accept"), /source reply/);
+  assert(host.find("Accept and close"));
   assert.deepEqual(model.tasks(ctx), [task]);
+  host.find("Accept and close").click();
+  const [done] = model.tasks(ctx);
+  assert.equal(done.state, "done");
+  assert.deepEqual(done.versions.map(v => v.id), [first.id]);
 });
 
 test("a long run of retries shares one round, loads only visible details and keeps other deliveries in reach", t => {
@@ -1445,7 +1700,8 @@ test("round defaults, manual choices, member reports and accepted history surviv
   messages.push(v1, v2);
   const t1 = createPanelModel(api).change(ctx, input, "create", v1);
   const t2 = createPanelModel(api).change(ctx, t1, "link", v2);
-  const done = createPanelModel(api).change(ctx, t2, "accept");
+  const model = createPanelModel(api);
+  const done = model.change(ctx, t2, "accept", model.confirmation(t2));
   assert.deepEqual(done.runs.map(r => [r.id, r.version]), [["a", 1], ["c", 2]]);
   const { closedAt, ...task } = done;
   task.state = "active";
@@ -1682,7 +1938,7 @@ test("a live main round stays distinct from completed subagents and the previous
   const refresh = () => { activity.version++; panels.observe(ctx); show("tasks"); };
   show("tasks");
   host.find("Working").click();
-  assert.match(host.find("mta-p-item").textContent, /Main agent · Running.*No subagents this round.*Last delivery v2/);
+  assert.match(host.find("mta-p-task").textContent, /Main agent · Running.*No subagents this round.*Last delivery v2/);
   assert.match(host.find("mta-p-branch").textContent, /Earlier assignments · 1/);
   assert.doesNotMatch(host.textContent, /Idle|Completed/);
   audit.status = "running";
@@ -2141,6 +2397,130 @@ test("pin pages preserve drafts, filters, details and scroll through tab switche
   host.find("返回列表").click();
   assert.equal(host.find("已更新")["aria-pressed"], "true");
   assert.deepEqual(actions, []);
+});
+
+test("failing to save a stop keeps the original task available", () => {
+  const { api, model, ctx } = fixture();
+  const task = model.change(ctx, input, "create", first);
+  api.taskChanged = () => { throw Error("quota"); };
+  assert.throws(() => model.change(ctx, task, "remove"), /quota/);
+  assert.deepEqual(model.tasks(ctx), [task]);
+});
+
+test("footer Track offers the previous three cards, without changing bookmarks, versions or the New task form", async t => {
+  const { api, ctx, model, messages, host, panels, show, actions } = dock(t);
+  const journal = require("../src/agents/journal.cjs");
+  ctx.agent.environmentId = ctx.environmentId;
+  const bridge = require("../src/agents/bridge.cjs").createBridge(api, { defaults: {} }, journal);
+  api.taskHistory = bridge;
+  api.taskChanged = bridge.record;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const enter = async () => { host.find("Track latest reply").click(); await settle(); };
+  messages.push(first, second);
+  show("tasks");
+  await enter();
+  assert.ok(host.find("Task name") || host.find("input"));
+  host.find("Cancel").click();
+  const task = model.change(ctx, input, "create", first);
+  const now = Date.now();
+  const candidates = Array.from({ length: 4 }, (_, i) => ({ ...task, id: String(i), title: "Draft " + i,
+    updatedAt: now + i }));
+  for (const row of candidates) api.taskChanged(ctx, row, null);
+  show("tasks");
+  await enter();
+  const menu = host.find("mta-p-track-menu");
+  assert.equal(menu.getAttribute("role"), "menu");
+  assert.ok(menu.find("New task…") && menu.find("mta-p-vtag"));
+  const choices = menu.querySelectorAll(".mta-p-track-option");
+  assert.equal(choices.length, 4);
+  assert.match(choices[1].title, /Draft 3 · v1/);
+  assert.match(choices[3].title, /Draft 1 · v1/);
+  assert.equal(document.activeElement, choices[0]);
+  const key = key => menu.dispatchEvent(Object.assign(new Event("keydown"), { key }));
+  key("ArrowUp");
+  assert.equal(document.activeElement, choices[3]);
+  key("Escape");
+  assert.equal(host.find("mta-p-track-menu"), undefined);
+  assert.equal(document.activeElement, host.find("Track latest reply"));
+  await enter();
+  host.find("New task…").click();
+  await settle();
+  assert.equal(host.find("input").value, ctx.thread.title);
+  assert.match(host.textContent, /Link this reply to/);
+  assert.match(host.textContent, /Second response/);
+  host.find("Cancel").click();
+  await panels.track(second);
+  assert.ok(host.find("input"));
+  assert.equal(host.find("mta-p-track-menu"), undefined);
+  host.find("Cancel").click();
+  await enter();
+  host.find("mta-p-track-menu").querySelectorAll(".mta-p-track-option")[1].click();
+  await settle();
+  const restored = model.tasks(ctx).find(t => t.id === "3");
+  assert.deepEqual(restored.versions, task.versions);
+  assert.ok(!model.alreadyLinked(ctx, second));
+  assert.ok(host.find("Back to list"));
+  assert.match(host.textContent, /Draft 3/);
+  assert.deepEqual(actions, []);
+  host.find("Back to list").click();
+  await enter();
+  panels.suspend();
+  assert.equal(getEventListeners(document, "pointerdown").length, 0);
+  assert.equal(getEventListeners(document, "focusin").length, 0);
+});
+
+test("first Track click survives a simultaneous store refresh and rejects a detached menu button", async t => {
+  const { api, ctx, panels, show, host, actions } = dock(t);
+  let version = 1;
+  api.taskHistory = {
+    version: () => version, release() {},
+    async stopped() {
+      version++;
+      show("tasks");
+      return [{ id: "old", title: "Old", threadId: ctx.thread.id, stoppedAt: 123, versions: [] }];
+    },
+    resume() { assert.fail("A detached button cannot restore anything"); },
+  };
+  show("tasks");
+  host.find("Track task").click();
+  await new Promise(resolve => setImmediate(resolve));
+  const option = host.find("mta-p-track-menu").querySelectorAll(".mta-p-track-option")[1];
+  assert.doesNotMatch(option.title, /v0/);
+  document.dispatchEvent(new Event("pointerdown"));
+  assert.equal(host.find("mta-p-track-menu"), undefined);
+  option.click();
+  assert.deepEqual(actions, []);
+  panels.suspend();
+});
+
+test("Track recovers from an unreadable menu, ignores a late lookup and keeps explicit bookmarks direct", async t => {
+  const { api, ctx, panels, show, host, actions, messages } = dock(t);
+  let lookups = 0, finish;
+  api.taskHistory = {
+    version: () => 1, release() {}, history: async () => [],
+    async stopped() {
+      if (++lookups === 1) throw Error("unavailable");
+      return new Promise(resolve => { finish = resolve; });
+    },
+  };
+  show("tasks");
+  host.find("Track task").click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(actions, ["unavailable"]);
+  assert.ok(host.find("input"));
+  host.find("Cancel").click();
+  host.find("Track task").click();
+  ctx.thread.id = "different";
+  show("tasks");
+  finish([]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(host.find("input"), undefined);
+  ctx.thread.id = "chat";
+  messages.push(first);
+  show("tasks");
+  await panels.track(first);
+  assert.equal(lookups, 2);
+  assert.ok(host.find("input"));
 });
 
 test("suspended state is scoped to the environment, agent, chat and provider instance", (t) => {

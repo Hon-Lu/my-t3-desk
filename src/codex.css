@@ -317,3 +317,47 @@ html:root.dark:not([data-theme-id]) .chat-markdown {
 
   &:focus-visible { outline: 2px solid var(--contrast-ring); }
 }
+
+/* Startup only, before the desktop's own confirmation host has mounted. */
+dialog.desk-quit {
+  -webkit-app-region: no-drag;
+  margin: auto;
+  padding: 0;
+  width: min(32rem, 100vw - 2rem);
+  max-height: calc(100dvh - 2rem);
+  border-radius: 1rem;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--background) var(--glass-opacity, 100%), transparent);
+  color: var(--popover-foreground, var(--foreground));
+  pointer-events: auto;
+
+  &::backdrop { background: color-mix(in srgb, var(--background) 60%, transparent); backdrop-filter: blur(4px); }
+  h2 { margin: 1.5rem 1.5rem 0; font-size: 1.25rem; font-weight: 600; line-height: 1.375; }
+  p { margin: 0.5rem 1.5rem 1.5rem; font-size: 0.875rem; line-height: 1.5; color: var(--muted-foreground); }
+
+  footer {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 0.5rem;
+    padding: 1rem 1.5rem;
+    background: color-mix(in srgb, var(--muted) 72%, transparent);
+    border-top: 1px solid var(--border);
+  }
+
+  button {
+    cursor: pointer;
+    border-radius: 0.5rem;
+    padding: 0.375rem 0.875rem;
+    font-size: 0.875rem;
+    font-weight: 500;
+    line-height: 1.25rem;
+    background: var(--popover);
+    border: 1px solid var(--input);
+    color: var(--popover-foreground, var(--foreground));
+
+    &[data-quit] { background: var(--destructive, var(--error)); border-color: transparent; color: white; }
+    &:hover { filter: brightness(0.92); }
+    &:focus { outline: 2px solid var(--ring); outline-offset: 2px; }
+  }
+}

@@ -1,8 +1,28 @@
 "use strict";
 
+// T3 owns discovery. Only its child repositories are automatic. Explicit
+// links may be outside the home and always keep their own name and order.
+function memoryFolders(root, tracked, excluded = []) {
+  const key = path => {
+    const value = path.replaceAll("\\", "/").replace(/\/+$/, "");
+    return /^(?:[a-z]:|\/\/)/i.test(value) ? value.toLowerCase() : value;
+  };
+  const prefix = key(root) + "/";
+  const skip = new Set(excluded.map(key));
+  for (const f of tracked) if (!f.discovered) skip.add(key(f.path));
+  return tracked.filter(f => {
+    if (!f.discovered) return true;
+    const path = key(f.path);
+    if (f.discovered !== true || skip.has(path) || !path.startsWith(prefix) ||
+        path.slice(prefix.length).split("/").some(part => !part || part === "." || part === "..")) return false;
+    skip.add(path);
+    return true;
+  });
+}
+
 // Kept self-contained so the build can embed it in T3's existing frontend bundle.
 // No persistent store, shell, provider calls or writes. Never treat a memory as a command.
-async function readMemories({ provider, sources, home, readFile, listEntries, signal, codexVersion }) {
+async function readMemories({ provider, sources, excludedFolders = [], home, readFile, listEntries, signal, codexVersion, maxClaudeNotes = 128 }) {
   const rows = sources.map(({ name, path }) => ({ name, path, entries: [] }));
   if (!rows.length) return rows;
   const unavailable = "Could not read native memory.";
@@ -93,10 +113,12 @@ async function readMemories({ provider, sources, home, readFile, listEntries, si
     // Claude's folder encoding is lossy. Never assign another project's notes
     // when two different registered paths produce the same native directory.
     const owners = new Map();
-    for (const row of valid) {
-      const id = memoryDir(key(row.path));
-      const unique = !owners.has(id) || owners.get(id) === key(row.path);
-      owners.set(id, unique ? key(row.path) : null);
+    // A hidden source must still block an ambiguous directory, without reading it.
+    for (const path of [...valid.map(row => row.path), ...excludedFolders]) {
+      const owner = key(path);
+      const id = memoryDir(owner);
+      const unique = !owners.has(id) || owners.get(id) === owner;
+      owners.set(id, unique ? owner : null);
     }
     await each(valid, async (row) => {
       const dir = memoryDir(hostPath(row.path));
@@ -122,8 +144,8 @@ async function readMemories({ provider, sources, home, readFile, listEntries, si
         const links = Array.from(index.matchAll(/\[[^\]\n]*\]\(([^)\n]*)\)/g), (m) => m[1]);
         names = [...new Set((names || links.filter(filenameOK)).filter((n) => !/^memory\.md$/i.test(n)))];
         if (index && !links.length && !names.length) row.entries.push(note(index, indexPath));
-        if (names.length > 128) row.error = partial;
-        for (const name of names.slice(0, 128)) jobs.push({ row, path: dir + "/" + name });
+        if (names.length > maxClaudeNotes) row.error = partial;
+        for (const name of names.slice(0, maxClaudeNotes)) jobs.push({ row, path: dir + "/" + name });
       } catch (error) {
         check();
         if (error?.failure !== "workspace_root_not_found") row.error = unavailable;
@@ -381,4 +403,4 @@ function referenceInput(grant, source, item) {
     root, file, item.title, item.body, !!item.pending]);
 }
 
-module.exports = { readMemories, referenceInput };
+module.exports = { memoryFolders, readMemories, referenceInput };

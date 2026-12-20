@@ -61,15 +61,12 @@ function harness() {
 }
 
 test("draft promotion does not need the current route, does not modify a prompt or unregistered chat", async () => {
-  const { a, api, bridge, request, draft, config, files, changes } = harness();
+  const { api, bridge, request, draft, config, files, changes } = harness();
   const other = { ...request, input: { threadId: "another" } };
   assert.equal(await bridge.prepareTurn(other), other);
   const remote = { ...request, environmentId: "remote" };
   assert.equal(await bridge.prepareTurn(remote), remote);
-  a.tools = false;
-  assert.equal(await bridge.prepareTurn(draft), draft);
   assert.deepEqual(changes, []);
-  a.tools = true;
   assert.equal(api.current(), null);
   const result = await bridge.prepareTurn(draft);
   assert.deepEqual(result.input, { ...draft.input, myT3AgentTools: true });
@@ -84,7 +81,80 @@ test("draft promotion does not need the current route, does not modify a prompt 
   assert(![...files.keys()].some(k => k.endsWith("AGENTS.md")));
 });
 
-test("busy chats are untouched and disabling revokes only owned switches and registration", async () => {
+test("legacy agent settings cannot disable Tasks or native memory for Claude and Codex", async () => {
+  for (const provider of ["claude", "codex"]) {
+    const { a, api, bridge, draft, request, row, identity, files, changes } = harness();
+    a.tools = false;
+    a.excludedFolders = ["/workspace/secret"];
+    identity.provider = provider;
+    identity.memoryBase = provider === "claude" ? "~/.claude" : "~/.codex";
+    const instanceId = provider === "claude" ? "claudeAgent" : "codex";
+    request.input.modelSelection = { instanceId };
+    draft.input.modelSelection = { instanceId };
+    const original = structuredClone(request);
+    const file = ".my-t3-agents/local/agent/chats/t.json";
+    files.set(file, JSON.stringify({ disabled: true }));
+    await bridge.prepareTurn(request);
+    const grant = JSON.parse(files.get(file));
+    assert.equal(grant.provider, provider);
+    assert.deepEqual(grant.excludedFolders, a.excludedFolders);
+    assert.equal(row.toolOverrides.mcpServers.my_t3_agents, true);
+    assert.deepEqual(request, original);
+    const ctx = { agent: a, environmentId: api.environmentId, ...identity, thread: { id: "t", instanceId, provider } };
+    const fileName = provider === "claude" ? "/projects/-workspace/memory/entry.md" : "/memories/MEMORY.md";
+    const note = { group: { path: a.path }, path: identity.memoryBase + fileName, body: "An entry" };
+    assert.match(await bridge.referenceId(ctx, note), /^[a-f0-9]{20}$/);
+    assert.equal((await bridge.prepareTurn(draft)).input.myT3AgentTools, true);
+    assert.equal(changes.filter(k => k === "settings").length, 1);
+    row.latestRun = { status: "running" };
+    a.excludedFolders = [];
+    await bridge.syncFolders(a);
+    assert.deepEqual(JSON.parse(files.get(file)).excludedFolders, []);
+  }
+});
+
+test("memory opt-outs follow new and active turns without prompt edits or reviving disabled grants", async () => {
+  const { a, row, bridge, request, draft, files, changes } = harness();
+  const grant = ".my-t3-agents/local/agent/chats/t.json";
+  const next = ".my-t3-agents/local/agent/chats/new.json";
+  const original = structuredClone(request);
+  await bridge.prepareTurn(request);
+  const first = JSON.parse(files.get(grant));
+  a.excludedFolders = ["/workspace/frontend"];
+  row.latestRun = { status: "running" };
+  changes.length = 0;
+  await bridge.syncFolders(a);
+  assert.deepEqual(changes, ["read", "write"]);
+  assert.deepEqual(JSON.parse(files.get(grant)), { ...first, excludedFolders: a.excludedFolders });
+  await bridge.prepareTurn(draft);
+  assert.deepEqual(JSON.parse(files.get(next)).excludedFolders, a.excludedFolders);
+  row.latestRun.status = "waiting";
+  a.excludedFolders = [];
+  await bridge.syncFolders(a);
+  assert.deepEqual(JSON.parse(files.get(grant)).excludedFolders, []);
+  files.set(grant, '{"disabled":true}');
+  await bridge.syncFolders(a);
+  assert.deepEqual(JSON.parse(files.get(grant)), { disabled: true });
+  assert.deepEqual(request, original);
+});
+
+test("a failed live refresh warns once and the next turn gets the saved selection", async () => {
+  const { a, api, row, bridge, request, files, errors } = harness();
+  await bridge.prepareTurn(request);
+  a.excludedFolders = ["/workspace/private"];
+  row.latestRun = { status: "running" };
+  api.offline = true;
+  await bridge.syncFolders(a);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /next turn/);
+  api.offline = false;
+  row.latestRun.status = "completed";
+  await bridge.prepareTurn(request);
+  const grant = JSON.parse(files.get(".my-t3-agents/local/agent/chats/t.json"));
+  assert.deepEqual(grant.excludedFolders, a.excludedFolders);
+});
+
+test("busy chats are untouched and removing an agent revokes only owned switches and registration", async () => {
   const { a, bridge, row, request, changes, config, files } = harness();
   row.running = true;
   await bridge.prepareTurn(request);
@@ -144,6 +214,23 @@ test("migrates old cards once, survives offline user edits, then receives a deli
   assert.deepEqual(d.api.store(k), []);
 });
 
+test("local stops survive enrolling the agent, without importing them into the visible list", async () => {
+  const { api, a, bridge, request, files } = harness();
+  const ctx = { agent: a, environmentId: "local", thread: { id: "t" } };
+  api.current = () => ctx;
+  const card = { id: "manual", threadId: "t", threadTitle: "Test", title: "A", versions: [], state: "ask", updatedAt: 33 };
+  bridge.record(ctx, card, null);
+  const [before] = await bridge.stopped(ctx);
+  await bridge.prepareTurn(request);
+  const restart = createBridge(api, { defaults: { runtime: { environment: "local" } },
+    files: { writeFile: "write", readFile: "read", listEntries: "list" } }, journal);
+  assert.deepEqual(await restart.stopped(ctx), [before]);
+  assert.deepEqual(api.store(journal.taskKey("agent", "local")), []);
+  assert.equal([...files.keys()].filter(k => k.includes("/events/")).length, 2);
+  const restored = await restart.resume(ctx, before);
+  assert.deepEqual(restored, { ...card, updatedAt: restored.updatedAt });
+});
+
 test("task replay rejects agent self-acceptance, erasure, version rewrite and stale or duplicate events", () => {
   const base = { id: "one", threadId: "t", threadTitle: "Chat", title: "Task", state: "check",
     updatedAt: 100, versions: [{ id: "msg1", rev: "a", at: 77, acceptedAt: null }] };
@@ -174,7 +261,7 @@ test("a draft reference and runtime agree on the same source across path aliases
   assert.equal(await bridge.referenceId({ ...ctx, identified: false }, row), null);
 });
 
-test("opted-out, archived, moved and delegated chats do not receive a grant", async () => {
+test("native T3 opt-outs, archived, moved and delegated chats do not receive a grant", async () => {
   for (const patch of [{ toolOverrides: { mcpServers: { my_t3_agents: false } } }, { archivedAt: 1 },
     { projectId: "elsewhere" }, { delegatedFrom: "other" }, { latestRun: { status: "waiting" } }]) {
     const d = harness();

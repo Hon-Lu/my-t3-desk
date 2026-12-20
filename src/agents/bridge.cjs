@@ -13,7 +13,7 @@ function createBridge(api, native, modules) {
   }
   async function referenceId(ctx, row) {
     const a = ctx.agent;
-    if (!active(a) || a.tools === false || !ctx.identified || !ctx.memoryBase) return null;
+    if (!active(a) || !ctx.identified || !ctx.memoryBase) return null;
     if (!ctx.thread.draftId && shell(ctx.thread.id)?.toolOverrides?.mcpServers?.[server] === false) return null;
     const grant = { environment: ctx.environmentId, agent: a.id, provider: ctx.thread.provider,
       instance: ctx.thread.instanceId, account: await hash(ctx.memoryAccount) };
@@ -54,14 +54,15 @@ function createBridge(api, native, modules) {
     if (!scopes.has(key)) scopes.set(key, { version: 0, events: new Map(), last: 0, queue: Promise.resolve() });
     return scopes.get(key);
   }
-  function serial(a, fn) {
+  function serial(a, fn, onError = () => failed(a)) {
     const state = scope(a);
     const request = state.queue.then(() => fn(state));
-    state.queue = request.catch(() => failed(a));
+    state.queue = request.catch(onError);
     return request;
   }
 
   const localKey = a => JSON.stringify(["tasks-history-v1", a.environmentId, a.id]);
+  const stoppedKey = (a, thread) => JSON.stringify(["tasks-stopped-v1", a.environmentId, a.id, thread]);
   const historyOrder = (a, b) => modules.acceptedAt(b) - modules.acceptedAt(a) || a.id.localeCompare(b.id);
   const unavailable = () => new Error(t("Task history is unavailable. Try again.", "暂时无法读取任务历史，请重试。"));
 
@@ -84,7 +85,7 @@ function createBridge(api, native, modules) {
     state.checkAfter = now + 60000;
   }
 
-  async function pages(a, ids) {
+  async function pages(a, ids, valid = t => modules.validTask(t) && t.stoppedAt == null) {
     const result = [];
     for (let i = 0; i < ids.length; i += 5) {
       const batch = await Promise.all(ids.slice(i, i + 5).map(async id => {
@@ -94,12 +95,21 @@ function createBridge(api, native, modules) {
         const bytes = Uint8Array.from(atob(raw.gzip), c => c.charCodeAt(0));
         const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
         const tasks = await new Response(stream).json();
-        if (!Array.isArray(tasks) || !tasks.every(modules.validTask)) throw unavailable();
+        if (!Array.isArray(tasks) || !tasks.every(valid)) throw unavailable();
         return tasks;
       }));
       for (const rows of batch) result.push(...rows);
     }
     return result;
+  }
+
+  async function stoppedPage(a, head, thread) {
+    if (!head?.stopped || !Object.hasOwn(head.stopped, thread)) return [];
+    const ids = head.stopped[thread];
+    if (!Array.isArray(ids) || ids.length > modules.stoppedLimit) throw unavailable();
+    const rows = await pages(a, ids, modules.validStop);
+    if (rows.length > modules.stoppedLimit || rows.some(t => t.threadId !== thread)) throw unavailable();
+    return rows;
   }
 
   // A checkpoint is published atomically. A concurrent publication may retire
@@ -119,7 +129,7 @@ function createBridge(api, native, modules) {
     // A large legacy journal is indexed by the authorized local process.
     // Do not fetch hundreds of files on the critical path of a new turn.
     if (origin === "turn" && (files.truncated || files.entries.length >= 64)) return null;
-    if (files.truncated && origin === "idle" && a.tools !== false) return null;
+    if (files.truncated && origin === "idle") return null;
     if (files.truncated) throw unavailable();
     const names = files.entries.filter(e => e.kind === "file" && /^[a-z0-9_-]+\.json$/i.test(e.path))
       .map(e => e.path.slice(0, -5)).sort();
@@ -140,13 +150,20 @@ function createBridge(api, native, modules) {
     const live = same && state.live ? state.live : await pages(a, head?.live || []);
     const ids = new Set(live.map(item => item.id));
     const events = [...entries.values()];
-    for (const change of events) if (change.before == null) ids.add(change.id);
+    const resuming = new Set();
+    for (const change of events) {
+      if (change.before == null || change.resume) ids.add(change.id);
+      if (change.resume) resuming.add(change.threadId);
+    }
+    // Only an explicit pending resume needs the stopped card on a normal sync.
+    const stopped = [];
+    for (const thread of resuming) stopped.push(...await stoppedPage(a, head, thread));
     const touched = new Set(events.map(e => e.id));
     const missing = [...touched].filter(id => !ids.has(id));
     const buckets = new Set(missing.map(modules.shard));
     const older = await pages(a, [...buckets].flatMap(b => head?.cold[b] || []));
     const base = live.concat(older.filter(item => touched.has(item.id)));
-    const { items, conflicts } = modules.replayTasks(events, base);
+    const { items, conflicts } = modules.replayTasks(events, base, stopped);
     return { head, live, events: entries, signatureFiles: signature, touched, items, conflicts };
   }
 
@@ -230,12 +247,80 @@ function createBridge(api, native, modules) {
     });
   }
 
+  // The menu reads just this chat's page. Include uncheckpointed user actions
+  // so a fresh stop is available even before another provider turn starts.
+  async function candidates(ctx, s) {
+    const a = ctx.agent, thread = ctx.thread.id;
+    const visible = () => api.store(taskKey(a)) || [];
+    const filter = rows => {
+      const ids = new Set(visible().map(t => t.id));
+      return modules.recentStops(rows.filter(t => !ids.has(t.id)), thread);
+    };
+    if (!active(a) || !api.store(journalKey(a))) return filter(api.store(stoppedKey(a, thread)) || []);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await sync(a, s);
+      const head = s.head;
+      let prior;
+      try { prior = await stoppedPage(a, head, thread); }
+      catch (e) {
+        if (attempt || (await read(a, "tasks.json"))?.revision === head?.revision) throw e;
+        continue;
+      }
+      if (head && (await read(a, "tasks.json"))?.revision !== head.revision) continue;
+      const events = [...s.events.values()].filter(e => e.threadId === thread);
+      if (!events.some(e => e.task === null)) return filter(prior);
+      const base = (s.live || []).filter(t => t.threadId === thread);
+      return filter(modules.replayTasks(events, base, prior).stopped);
+    }
+    throw unavailable();
+  }
+
+  function stopped(ctx) {
+    return serial(ctx.agent, s => candidates(ctx, s), () => {});
+  }
+
+  function resume(ctx, selected) {
+    const a = ctx.agent, thread = ctx.thread.id;
+    return serial(a, async s => {
+      const original = (await candidates(ctx, s)).find(t =>
+        t.id === selected.id && t.stoppedAt === selected.stoppedAt);
+      const current = api.current();
+      if (!original || selected.threadId !== thread || current?.thread?.id !== thread ||
+          current.agent.id !== a.id || current.environmentId !== ctx.environmentId)
+        throw unavailable();
+      const event = modules.resumeEvent(crypto.randomUUID(), original);
+      const saved = active(a) && api.store(journalKey(a));
+      if (saved) {
+        saved.pending.push({ ...event, spool: 2 });
+        api.store(journalKey(a), saved);
+        await sync(a, s);
+      } else {
+        const key = stoppedKey(a, thread);
+        const { items: [card] } = modules.replayTasks([event], [], [original]);
+        if (!card) throw unavailable();
+        api.store(taskKey(a), [card, ...(api.store(taskKey(a)) || [])]);
+        api.store(key, (api.store(key) || []).filter(t => t.id !== card.id));
+        s.version++;
+        api.changed();
+      }
+      const restored = (api.store(taskKey(a)) || []).find(t => t.id === selected.id && t.threadId === thread);
+      if (!restored || restored.state === "done" || restored.updatedAt !== event.at) throw unavailable();
+      return restored;
+    }, () => {});
+  }
+
   function record(ctx, previous, next) {
     const a = ctx.agent, state = scope(a);
     const saved = active(a) && api.store(journalKey(a));
     state.version++;
     state.archive?.delete(previous?.id);
     if (!saved) {
+      if (!next && previous && previous.state !== "done") {
+        const k = stoppedKey(a, previous.threadId);
+        const stop = { ...previous, stoppedAt: Math.max(Date.now(), previous.updatedAt + 1) };
+        const rows = (api.store(k) || []).filter(t => t.id !== previous.id);
+        api.store(k, modules.recentStops([stop, ...rows], previous.threadId));
+      }
       if (modules.archived(previous)) {
         const older = api.store(localKey(a)) || [];
         api.store(localKey(a), older.filter(item => item.id !== previous.id));
@@ -250,8 +335,21 @@ function createBridge(api, native, modules) {
     if (api.store(journalKey(a))) return;
     const items = new Map([...(api.store(localKey(a)) || []), ...(api.store(taskKey(a)) || [])].map(t => [t.id, t]));
     if (![...items.values()].every(modules.validTask)) throw new Error("Invalid local tasks");
-    api.store(journalKey(a), { pending: [...items.values()].map(task =>
-      ({ ...modules.taskEvent(crypto.randomUUID(), null, task, "import"), spool: 2 })) });
+    const pending = [...items.values()].map(task =>
+      ({ ...modules.taskEvent(crypto.randomUUID(), null, task, "import"), spool: 2 }));
+    const migrated = [];
+    for (const thread of a.chats) {
+      const key = stoppedKey(a, thread), local = api.store(key);
+      if (!local?.length) continue;
+      for (const { stoppedAt, ...task } of modules.recentStops(local, thread)) {
+        if (items.has(task.id)) continue;
+        pending.push({ ...modules.taskEvent(crypto.randomUUID(), null, task, "import"), spool: 2 },
+          { ...modules.taskEvent(crypto.randomUUID(), task, null), at: stoppedAt, spool: 2 });
+      }
+      migrated.push(key);
+    }
+    api.store(journalKey(a), { pending });
+    for (const key of migrated) api.store(key, []);
   }
   async function register(a) {
     const ignore = { cwd: a.path, relativePath: ".my-t3-agents/.gitignore" };
@@ -294,6 +392,32 @@ function createBridge(api, native, modules) {
     return true;
   }
 
+  // Ordinary turns refresh their own grant. Bring already running or waiting
+  // turns up to date on a settings change without touching historical chats.
+  async function syncFolders(a) {
+    if (!active(a)) return;
+    return serial(a, async () => {
+      const snapshot = native.registry.get(native.threadCommands.snapshotAtom(a.environmentId));
+      const chats = new Set(a.chats);
+      for (const row of snapshot?.threads ?? []) {
+        if (!chats.has(row.id) || !safe(row.id) || row.projectId !== a.projectId ||
+            !["running", "waiting"].includes(row.latestRun?.status)) continue;
+        try {
+          const file = chatFile(row.id);
+          const grant = await read(a, file);
+          if (!grant || grant.disabled || grant.agent !== a.id || grant.project !== a.projectId ||
+              grant.thread !== row.id || grant.environment !== a.environmentId || grant.root !== a.path) continue;
+          await write(a, file, { ...grant, excludedFolders: a.excludedFolders });
+        } catch {
+          // The local selection is already saved. One failed refresh must
+          // not prevent other active chats from receiving it.
+          warn("folders:" + a.id, "Memory settings saved. Some chats will refresh on their next turn.",
+            "记忆设置已保存。部分对话将在下一轮更新。");
+        }
+      }
+    });
+  }
+
   async function disable(a) {
     if (!active(a)) return;
     return serial(a, async state => {
@@ -326,7 +450,7 @@ function createBridge(api, native, modules) {
     let a, sending;
     try {
       a = api.agents().find(agent => agent.chats.includes(input.threadId));
-      if (!active(a) || a.tools === false) return target;
+      if (!active(a)) return target;
       const draft = input.bootstrap?.createThread;
       const thread = draft ? { id: input.threadId } : api.threads(a).find(t => t.id === input.threadId);
       if (!thread || (draft && draft.projectId !== a.projectId)) return target;
@@ -334,7 +458,7 @@ function createBridge(api, native, modules) {
       sending.sends = (sending.sends || 0) + 1;
       return await serial(a, async state => {
         const latest = api.agents().find(v => v.id === a.id);
-        if (!active(latest) || latest.tools === false || latest.path !== a.path || latest.projectId !== a.projectId ||
+        if (!active(latest) || latest.path !== a.path || latest.projectId !== a.projectId ||
             !latest.chats.includes(thread.id) || !native.canOperate(a.environmentId))
           return target;
         const instance = input.modelSelection?.instanceId ?? draft?.modelSelection?.instanceId ?? thread.instanceId;
@@ -356,7 +480,8 @@ function createBridge(api, native, modules) {
         if (!state.last || api.store(journalKey(a)).pending.length) await sync(a, state, "turn");
         const account = role.identified ? await hash(role.memoryAccount) : null;
         await write(a, chatFile(thread.id), { agent: a.id, project: a.projectId, root: a.path,
-          thread: thread.id, environment: a.environmentId, provider: role.provider, instance, account, home: role.memoryBase });
+          thread: thread.id, environment: a.environmentId, provider: role.provider, instance, account,
+          home: role.memoryBase, excludedFolders: latest.excludedFolders });
         state.last = Date.now();
         if (draft) return { ...target, input: { ...input, myT3AgentTools: true } };
         await switches(a, shell(thread.id), true);
@@ -392,7 +517,7 @@ function createBridge(api, native, modules) {
     }
     if (Date.now() - state.last > (idle ? 45000 : 9000)) refresh();
   }
-  return { prepareTurn, observe, record, disable, referenceId, available: active, history,
+  return { prepareTurn, observe, record, stopped, resume, disable, syncFolders, referenceId, history,
     archivedTask: (ctx, id) => scope(ctx.agent).archive?.get(id),
     archivedLink: (ctx, match) => {
       const archive = scope(ctx.agent).archive;

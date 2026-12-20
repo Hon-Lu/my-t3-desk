@@ -65,7 +65,7 @@ function demo(t, provider = "codex") {
     const payload = { type, nodeId, ordinal, status, ...v };
     db.prepare("INSERT INTO " + prefix + "nodes VALUES (?,?,?,?)").run(thread, run.id, nodeId, parent);
     db.prepare("INSERT INTO " + prefix + "turn_items VALUES (?,?,?,?,NULL,?,?,?,?)")
-      .run(thread, run.id, nodeId, run.providerThreadId, ordinal, status, type, JSON.stringify(payload));
+      .run(thread, run.id, nodeId, v.providerThreadId ?? run.providerThreadId, ordinal, status, type, JSON.stringify(payload));
     return nodeId;
   }
   function call(output, input, ordinal = 1, parent = "root", name = "task_update") {
@@ -227,6 +227,134 @@ for (const state of ["review", "deliver"]) {
   });
 }
 
+test("one delivery on the same card links only the last explicit final answer after continuation", t => {
+  const d = demo(t);
+  const start = { title: "Build", state: "active" };
+  const first = d.update(start);
+  d.call(first, start);
+  d.service.reconcile();
+  const args = { id: first.id, revision: first.revision, state: "deliver" };
+  const out = d.update(args);
+  d.call(out, args, 3);
+  d.answer("Earlier reply", 2);
+  d.answer("Initial delivery", 4, { providerTurnId: "initial" });
+  assert.equal(d.service.reconcile(), true);
+  assert.deepEqual(d.cards()[0].versions, []);
+  d.answer("Latest delivery", 7, { providerTurnId: "continued" });
+  d.answer("Intermediate progress", 6, { phase: "commentary" });
+  d.answer("Later progress", 8, { phase: "commentary" });
+  d.answer("Child delivery", 9, {}, "child");
+  d.answer("Notification", 10, { delivery: "async" });
+  d.answer("Different provider", 11, { providerThreadId: "another" });
+  d.turn("one", "completed");
+  d.turn("another");
+  d.answer("Later turn");
+  d.turn("another", "completed");
+  for (let i = 0; i < 2; i++) {
+    const [task] = taskService(d.session).list({}).tasks;
+    assert.equal(task.state, "replied");
+    assert.equal(task.needsLink, undefined);
+    assert.equal(task.versions, 1);
+  }
+  const [card] = d.cards();
+  assert.equal(card.versions[0].id, "message-one-7");
+  assert.equal(card.versions[0].rev, revision("Latest delivery"));
+  assert.equal(card.runs.length, 1);
+  assert.equal(card.runs[0].version, 1);
+});
+
+test("multiple answers remain manual for a shared run, unclear phases or invalid final message", t => {
+  for (const reason of ["other task", "new request", "no phase", "mixed", "missing message", "notification", "linked"]) {
+    const d = demo(t, reason === "no phase" ? "claude" : "codex");
+    if (reason === "other task") {
+      const start = { title: "Also in this run", state: "active" };
+      d.call(d.update(start), start, 1);
+      d.service.reconcile();
+    }
+    const args = { title: "Delivery", state: "deliver" };
+    const out = d.update(args);
+    d.call(out, args, 2);
+    d.answer("First", 3);
+    if (reason === "new request") d.item(4, "user_message", { createdBy: "user", text: "Something else" });
+    d.answer("Last", reason === "new request" ? 5 : 4, reason === "mixed" ? { phase: null } : {});
+    const table = d.prefix + "messages";
+    if (reason === "missing message") d.db.exec("DELETE FROM " + table + " WHERE message_id='message-one-4'");
+    if (reason === "notification") d.db.exec("UPDATE " + table +
+      " SET payload_json=json_set(payload_json,'$.notification',1) WHERE message_id='message-one-4'");
+    if (reason === "linked") {
+      const other = { id: "other", state: "active", title: "Existing", threadId: "t", threadTitle: "Demo",
+        updatedAt: 100, versions: [{ id: "message-one-4", rev: revision("Last"), at: 50, acceptedAt: null }] };
+      put(path.join(d.root, "events", "other.json"), taskEvent("other", null, other));
+    }
+    d.turn("one", "completed");
+    d.service.reconcile();
+    d.service.maintain();
+    const [task] = d.service.list({ id: out.id }).tasks;
+    assert.equal(task.needsLink, true, reason);
+    assert.equal(task.versions, 0, reason);
+  }
+});
+
+test("discovery resolves a previously unlinked continuation once, without replacing its earlier delivery", t => {
+  const d = demo(t);
+  const first = { title: "Build", state: "deliver" };
+  d.call(d.update(first), first);
+  d.answer("Previously linked");
+  d.turn("one", "completed");
+  d.service.reconcile();
+  const [prior] = d.cards();
+  d.turn("continued");
+  const next = { id: prior.id, revision: prior.updatedAt, state: "deliver" };
+  const out = d.update(next);
+  d.call(out, next);
+  d.answer("First result");
+  d.answer("Final result", 3);
+  d.turn("continued", "completed");
+  // The prior release saved the receipt without identifying the final reply.
+  taskService({ ...d.session, verify: () => ({ manual: true }) }).reconcile();
+  assert.ok(d.cards()[0].manualLink);
+  d.service.maintain();
+  taskService(d.session).maintain();
+  const [after] = d.cards();
+  assert.equal(after.manualLink, undefined);
+  assert.deepEqual(after.versions[0], prior.versions[0]);
+  assert.deepEqual(after.versions.map(v => v.id), ["message-one-2", "message-continued-3"]);
+  assert.deepEqual(after.runs.map(r => r.version), [1, 2]);
+  assert.equal(d.service.list({}).tasks[0].state, "replied");
+});
+
+test("an older unresolved delivery cannot override later edits, closure, pending work or a manual link", t => {
+  for (const reason of ["changed", "accepted", "new work", "chosen", "ordinary"]) {
+    const d = demo(t);
+    const args = { title: "Delivery", state: "deliver" };
+    d.call(d.update(args), args);
+    d.answer("First");
+    if (reason !== "ordinary") d.answer("Second", 3);
+    d.turn("one", "completed");
+    taskService({ ...d.session, verify: () => ({ manual: true }) }).reconcile();
+    const [old] = d.cards();
+    if (reason === "new work") {
+      d.turn("next");
+      d.update({ id: old.id, revision: old.updatedAt, state: "active" });
+    } else if (reason !== "ordinary") {
+      const user = { ...old, updatedAt: old.updatedAt + 1 };
+      if (reason === "chosen" || reason === "accepted") {
+        user.versions = [{ id: "message-one-2", rev: revision("First"), at: old.updatedAt,
+          acceptedAt: reason === "accepted" ? user.updatedAt : null }];
+        delete user.manualLink;
+        if (reason === "accepted") {
+          user.state = "done";
+          user.closedAt = user.updatedAt;
+        }
+      }
+      put(path.join(d.root, "events", "user.json"), taskEvent("user", old, user));
+    }
+    const before = d.cards();
+    d.service.maintain();
+    assert.deepEqual(d.cards(), before, reason);
+  }
+});
+
 test("multiple deliveries, missing answers and async replies stay unlinked", t => {
   const d = demo(t);
   for (const [index, title] of ["one", "two"].entries()) {
@@ -355,10 +483,19 @@ test("retries do not duplicate decisions, agent scope lists other chats read-onl
 test("the protocol exposes exactly three tools, cannot accept, schedule, pass paths or select an account", () => {
   assert.deepEqual(tools.map(t => t.name), ["task_list","task_update","memory_lookup"]);
   assert(instructions.length <= 400);
+  assert.match(instructions, /before work or delegation.*memory_lookup per project unless checked/i);
+  assert.match(instructions, /'agent' for shared preferences/i);
+  assert.match(instructions, /subagents.*path.*key notes.*read and follow.*CLAUDE\.md and AGENTS\.md/i);
+  const memory = tools.find(tool => tool.name === "memory_lookup");
+  assert.equal(memory.annotations.readOnlyHint, true);
+  assert.match(memory.description, /linked folder.*preferences and facts.*'agent'.*shared preferences/);
+  assert.match(memory.description, /explicit request.*generated indexes.*subagent reports/i);
   const update = tools.find(tool => tool.name === "task_update");
   assert.deepEqual(update.inputSchema.properties.state.enum, ["active", "decision", "deliver"]);
   assert.doesNotMatch(instructions + update.description, /\breview\b/);
-  assert.match(instructions, /task_update.*deliver/);
+  assert.match(instructions, /task_update.*multi-step.*deliver.*prototypes.*reports.*code/);
+  assert.match(instructions, /Reuse matching open tasks via task_list/);
+  assert.match(update.description, /deliver.*prototype during discussion/);
   assert.match(update.description, /Skip routine chat/);
   validate("task_update", { state: "deliver", title: "Report" });
   for (const args of [{ state: "done" }, { state: "delete" }, { state: "active", title: "x".repeat(101) },
@@ -395,6 +532,17 @@ test("stdio exposes no instructions or tools to an unrelated client and handles 
     if (ok) assert.deepEqual(JSON.parse(result.content[0].text).tasks, []);
   }
 });
+
+function startClient(d) {
+  const input = new PassThrough(), output = new PassThrough();
+  serve(d.options, input, output);
+  async function request(method, params) {
+    const result = new Promise(resolve => output.once("data", chunk => resolve(JSON.parse(chunk.toString()).result)));
+    input.write(JSON.stringify({ id: method, method, params }) + "\n");
+    return result;
+  }
+  return { input, request };
+}
 
 function memory(d, args) { return lookup(d.session, d.session.current(), args); }
 function index(source, titles) {
@@ -440,6 +588,47 @@ for (const version of ["v1", "v2"]) {
   });
 }
 
+for (const provider of ["codex", "claude"]) {
+  test(provider + " lookup follows discoveries and exclusions in an existing MCP session", async t => {
+    const d = demo(t, provider);
+    const child = { name: "OneID", path: path.join(d.base, "OneID"), discovered: true };
+    const next = { name: "Backend", path: path.join(d.base, "services", "Backend"), discovered: true };
+    const publish = (...rows) => d.db.prepare("UPDATE projection_projects SET tracked_folders_json=?")
+      .run(JSON.stringify([...rows, ...d.folders]));
+    for (const f of [child, next]) {
+      fs.mkdirSync(path.join(f.path, ".git"), { recursive: true });
+      if (provider === "claude") put(path.join(d.native, "projects", f.path.replace(/[^a-z0-9]/gi, "-"),
+        "memory", "topic.md"), "# " + f.name + " note");
+    }
+    if (provider === "codex") put(path.join(d.native, "memories", "MEMORY.md"),
+      index(child.path, ["OneID note"]) + index(next.path, ["Backend note"]));
+    await assert.rejects(memory(d, { source: child.name }), /exact/);
+    publish(child);
+    const [note] = (await memory(d, { source: child.name })).entries;
+    assert.equal(note.summary, "OneID note");
+    put(d.registration, { ...d.grant, excludedFolders: [child.path] });
+    await assert.rejects(memory(d, { source: child.name, id: note.id }), /exact/);
+    publish(child, next);
+    assert.equal((await memory(d, { source: next.name })).entries[0].summary, "Backend note");
+    await assert.rejects(memory(d, { source: child.name }), /exact/);
+    assert.deepEqual((await memory(d, { source: "Peer" })).entries, []);
+    put(d.registration, d.grant);
+    assert.equal((await memory(d, { source: child.name, id: note.id })).entries[0].id, note.id);
+    publish(next);
+    await assert.rejects(memory(d, { source: child.name }), /exact/);
+  });
+}
+
+test("Claude lookup also refuses a hidden sibling with the same native memory path", async t => {
+  const d = demo(t, "claude");
+  const children = ["a_b", "a-b"].map(name => ({ name, path: path.join(d.base, name), discovered: true }));
+  for (const child of children) fs.mkdirSync(path.join(child.path, ".git"), { recursive: true });
+  d.db.prepare("UPDATE projection_projects SET tracked_folders_json=?").run(JSON.stringify(children));
+  put(d.registration, { ...d.grant, excludedFolders: [children[1].path] });
+  await assert.rejects(memory(d, { source: "a_b" }), /cannot be verified/);
+  await assert.rejects(memory(d, { source: "a-b" }), /exact/);
+});
+
 test("unknown accounts, ambiguous folder names, changed profiles and memory paths fail closed", async t => {
   const d = demo(t);
   assert.throws(() => profile(d.session, { ...d.grant, account: null }), /off/);
@@ -469,8 +658,16 @@ test("Claude resolves a linked worktree and reads only the requested note from t
   const body = "---\nname: Approval\ndescription: Wait for confirmation\n---\nDo not publish without approval.";
   put(path.join(dir, "release.md"), body);
   put(path.join(dir, "MEMORY.md"), "[topic](release.md)\n[private](../../private.md)");
-  const [entry] = (await memory(d, { source: "Peer" })).entries;
+  const target = await memory(d, { source: "Peer" });
+  const [entry] = target.entries;
   assert(entry && !entry.text);
+  assert.equal(target.projectRoot, main);
+  assert.equal(target.workFolder, d.peer);
+  assert.equal(target.memoryDir, dir);
+  assert.match(target.guidance, /workFolder.*delegation.*native Claude.*memoryDir.*Verify/);
+  const miss = await memory(d, { source: "Peer", query: "unrelated" });
+  assert.deepEqual(miss.entries, []);
+  assert.match(miss.guidance, /Read MEMORY\.md first.*preserving existing links/);
   const [detail] = (await memory(d, { source: "Peer", id: entry.id })).entries;
   assert.match(detail.text, /Do not publish/);
   assert.equal((await memory(d, { source: "agent" })).entries.length, 0);
@@ -481,6 +678,62 @@ test("Claude resolves a linked worktree and reads only the requested note from t
   await assert.rejects(memory(d, { source: "Peer" }), /off/);
   put(path.join(admin, "gitdir"), path.join(d.base, ".git"));
   assert.throws(() => folderRoot(d.peer), /off/);
+});
+
+test("Claude discovers the correct native scope even before the first note, without writing it", async t => {
+  const d = demo(t, "claude");
+  const args = { source: "Peer" };
+  d.call(null, args, 1, "root", "memory_lookup");
+  const { input, request } = startClient(d);
+  try {
+    const init = await request("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "claude-code" } });
+    assert.equal(init.instructions, instructions);
+    assert(!init.instructions.includes(d.peer));
+    const result = await request("tools/call", { name: "memory_lookup", arguments: args });
+    assert(!result.isError);
+    const answer = JSON.parse(result.content[0].text);
+    assert.deepEqual(answer.entries, []);
+    assert.equal(answer.memoryDir, path.join(d.native, "projects", d.peer.replace(/[^a-z0-9]/gi, "-"), "memory"));
+    assert.equal(fs.existsSync(answer.memoryDir), false);
+    assert.match(answer.guidance, /Check for MEMORY\.md/);
+    const agent = await memory(d, { source: "agent" });
+    assert.equal(agent.memoryDir, path.join(d.native, "projects", d.base.replace(/[^a-z0-9]/gi, "-"), "memory"));
+    assert.notEqual(agent.memoryDir, answer.memoryDir);
+  } finally {
+    input.end();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+});
+
+test("Claude never suggests a native target through a redirected parent or incomplete data", async t => {
+  const d = demo(t, "claude");
+  const projects = path.join(d.native, "projects");
+  fs.symlinkSync(d.base, projects, "junction");
+  const redirected = await memory(d, { source: "Peer" });
+  assert(redirected.warning);
+  assert.equal(redirected.memoryDir, undefined);
+  assert.match(redirected.guidance, /unavailable/i);
+  fs.unlinkSync(projects);
+  const dir = path.join(projects, d.peer.replace(/[^a-z0-9]/gi, "-"), "memory");
+  put(path.join(dir, "bad.md"), "x".repeat(4 * 1024 * 1024 + 1));
+  const partial = await memory(d, { source: "Peer" });
+  assert(partial.warning);
+  assert.equal(partial.memoryDir, undefined);
+});
+
+test("targeted Claude lookup covers large linked projects and rejects redirected indexes", async t => {
+  const d = demo(t, "claude");
+  const dir = (await memory(d, { source: "Peer" })).memoryDir;
+  for (let i = 0; i < 134; i++) put(path.join(dir, i + ".md"), "Memory " + i);
+  put(path.join(dir, "zz.md"), "Special release check");
+  const hit = await memory(d, { source: "Peer", query: "Special" });
+  assert.equal(hit.entries[0].summary, "Special release check");
+  assert.equal(hit.memoryDir, dir);
+  assert.equal(hit.warning, undefined);
+  fs.symlinkSync(d.base, path.join(dir, "MEMORY.md"), "junction");
+  const invalid = await memory(d, { source: "Peer" });
+  assert(invalid.warning);
+  assert.equal(invalid.memoryDir, undefined);
 });
 
 test("native directory links cannot redirect a read or a task write", async t => {
@@ -551,18 +804,15 @@ test("the MCP result returns scoped summaries and a changed login invalidates th
   const d = demo(t);
   put(path.join(d.native, "memories", "MEMORY.md"), index(d.base, ["Keep private"]) + index(d.peer, ["Office"]));
   d.call(null, { source: "Peer" }, 1, "root", "memory_lookup");
-  const input = new PassThrough(), output = new PassThrough();
-  serve(d.options, input, output);
-  async function request(method, params) {
-    const result = new Promise(resolve => output.once("data", chunk => resolve(JSON.parse(chunk.toString()).result)));
-    input.write(JSON.stringify({ id: method, method, params }) + "\n");
-    return result;
-  }
+  const { input, request } = startClient(d);
   await request("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "codex-mcp-client" } });
   const call = { name: "memory_lookup", arguments: { source: "Peer" } };
   const result = await request("tools/call", call);
   const answer = JSON.parse(result.content[0].text);
   assert.equal(answer.entries[0].summary, "Office");
+  assert.equal(answer.projectRoot, d.peer);
+  assert.equal(answer.memoryDir, undefined);
+  assert.match(answer.guidance, /native Codex.*cwd.*projectRoot.*pending/i);
   assert(!result.content[0].text.includes("Keep private"));
   put(d.registration, { ...d.grant, account: "changed" });
   const denied = await request("tools/call", call);

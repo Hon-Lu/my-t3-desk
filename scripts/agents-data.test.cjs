@@ -175,9 +175,12 @@ function fixture(t) {
     () => ui,
     () => {},
     () => {},
-    async (options) => {
-      state.readOptions = options;
-      return options.sources.map((s) => ({ ...s, entries: [] }));
+    {
+      memoryFolders: require("../src/agents/memory.cjs").memoryFolders,
+      async readMemories(options) {
+        state.readOptions = options;
+        return options.sources.map((s) => ({ ...s, entries: [] }));
+      },
     }
   );
   const api = connect();
@@ -229,6 +232,69 @@ test("new workspaces use the normal project, folder and file APIs and open a bla
   assert.equal(api.current().thread.provider, "claude");
   assert.equal(api.current().agent.main, "t1");
   assert.equal(api.current().agent.folders.length, 1);
+});
+
+test("agent saves retire the former tools setting and preserve existing chats and folder exclusions", async t => {
+  const { api, register, state, connect } = fixture(t);
+  const key = "index:local";
+  await register({ tools: false, excludedFolders: ["C:/app/private"] });
+  const [saved] = api.store(key);
+  assert.equal(Object.hasOwn(saved, "tools"), false);
+  api.store(key, [{ ...saved, tools: false }]);
+  const next = connect();
+  await next.save({ ...saved, name: "Updated", instructions: "original", original: "original",
+    environmentId: "local", folders: [], originalFolders: [] });
+  const [updated] = next.store(key);
+  assert.deepEqual(updated, { ...saved, name: "Updated" });
+  assert.deepEqual(state.writes, []);
+});
+
+test("discoveries follow T3 live, while opt-outs survive reconnects and never untrack anything", async t => {
+  const { state, register, api, catalog, connect } = fixture(t);
+  const one = { name: "OneId", path: "C:\\app\\OneID", discovered: true };
+  const two = { name: "Backend", path: "C:/app/services/backend", discovered: true };
+  const external = { name: "Alias", path: "D:\\Projects\\external" };
+  const manual = { originalFolders: [external], folders: [external] };
+  state.project.trackedFolders = [one, external];
+  await register(manual);
+  const { id } = api.agents()[0];
+  catalog.settings.providerInstances = { claudeAgent: { config: { homePath: "C:\\Claude Work" } } };
+  const sources = async client => {
+    await client.memories();
+    return state.readOptions.sources.map(f => f.name);
+  };
+  assert.deepEqual(await sources(api), ["Release", "OneId", "Alias"]);
+  await register({ ...manual, id, excludedFolders: ["c:/APP/oneid/"], originalExcludedFolders: [] });
+  state.project.trackedFolders = [two, external];
+  const other = connect();
+  assert.deepEqual(await sources(other), ["Release", "Backend", "Alias"]);
+  state.project.trackedFolders = [{ ...one, name: "Renamed" }, two, external];
+  assert.deepEqual(await sources(other), ["Release", "Backend", "Alias"]);
+  assert.deepEqual(other.projects()[0].folders, state.project.trackedFolders);
+  assert.deepEqual(state.readOptions.excludedFolders, ["c:/app/oneid"]);
+  await assert.rejects(register({ ...manual, id, originalExcludedFolders: [] }), /Linked folders/);
+  await register({ ...manual, id, excludedFolders: [], originalExcludedFolders: ["c:/app/oneid"] });
+  assert.deepEqual(await sources(api), ["Release", "Renamed", "Backend", "Alias"]);
+  assert.deepEqual(state.writes, []);
+  await register({ ...manual, id, folders: [one, external, { name: "Next", path: "D:/next" }] });
+  assert.deepEqual(state.writes.map(w => w.op), ["update"]);
+  assert.deepEqual(state.writes[0].input.trackedFolders, [external, { name: "Next", path: "D:\\next" }]);
+});
+
+test("T3 can discover a requested child while creating a new home", async t => {
+  const { state, register, api } = fixture(t);
+  state.contents = null;
+  state.afterRead = () => {
+    const added = state.projects.find(p => p.workspaceRoot === "C:\\new");
+    if (added) added.trackedFolders = [
+      { name: "API", path: "C:\\new\\api", discovered: true },
+      { name: "Docs", path: "C:\\new\\docs", discovered: true },
+    ];
+  };
+  await register({ projectId: null, path: "C:/new", original: null, instructions: "# Release",
+    folders: [{ name: "API alias", path: "C:/new/api" }] });
+  assert.deepEqual(api.current().agent.folders.map(f => f.name), ["API", "Docs"]);
+  assert.deepEqual(state.writes.map(w => w.op), ["create", "write"]);
 });
 
 test("a missing link leaves the home available for an immediate retry", async (t) => {
@@ -366,12 +432,34 @@ test("original reply navigation reactivates a native citation and leaves foreign
   assert.equal(link.searchParams.get("end"), "7");
 });
 
+test("only sidebar consumers resolve status, and only for saved chats", async t => {
+  const { api, agent, row, promote } = await chatPair(t, false);
+  const signal = { kind: "approval" };
+  const select = shell => {
+    assert.equal(shell, row);
+    return signal;
+  };
+  assert.equal(api.threads(agent, select).find(r => r.id === row.id).signal, null);
+  promote();
+  row.pendingSubagentRequest = "approval";
+  const saved = api.threads(agent, select).find(r => r.id === row.id);
+  assert.equal(saved.signal, signal);
+  assert.equal(saved.running, false);
+  assert.equal(api.current().thread.signal, null);
+});
+
 test("chat menus match T3 actions, language and the delete confirmation setting", () => {
   const draft = chatMenuItems({ draftId: "d1", canDelete: true }, true);
   const saved = chatMenuItems({ canDelete: true, canArchive: true }, true);
   assert.deepEqual(draft.map((i) => i.label), ["Make main", "Delete…"]);
   assert.deepEqual(saved.map((i) => i.label), ["Make main", "Archive", "Delete…"]);
   assert.deepEqual(saved.map((i) => translate(i.label, "zh")), ["设为主对话", "归档", "删除…"]);
+  const shortcuts = [{ id: "pin" }, { id: "unread" }];
+  assert.deepEqual(chatMenuItems({}, true, true, shortcuts).map(i => i.id), ["pin", "unread"]);
+  assert.deepEqual(chatMenuItems({}, true, false, shortcuts).map(i => i.id),
+    ["pin", "unread", "main", "archive", "delete"]);
+  assert.deepEqual(chatMenuItems({}, true, true), []);
+  assert.deepEqual(chatMenuItems({ draftId: "d1" }, true, true), []);
   assert.equal(draft.at(-1).destructive, true);
   assert.equal(saved.at(-1).destructive, true);
   const locked = chatMenuItems({ canArchive: false, canDelete: false }, false);
@@ -593,7 +681,8 @@ test("action bindings reject ambiguous handlers, mismatched stores and swapped o
     "reorderActiveThread:x,markThreadUnread:y,archiveThread:arc,deleteThread:del}=actions()",
     "let a=api(),d=store.getState().getDraftSession(k);if(!d||d.promotedTo)return;",
     "case`discard`:{let t=store.getState().getDraftSession(k);t&&!t.promotedTo&&discard(k);return}",
-    "canOperate:access(t.environmentId,scope),canTriage:ok(),isRunning:!idle(t.runtime),hasCompletedRun:r",
+    "canOperate:access(t.environmentId,scope),canTriage:ok(),isRunning:!idle(t.runtime),hasCompletedRun:r(t.latestRun,t.source)",
+    "case`pin`:pin(t);return;case`unpin`:unpin(t);return;case`turn-into-project`:",
     "case`archive`:{if(ask){let e=await a.dialogs.confirm(title)}let x=await arc(t,{onArchived:f});}",
     "case`delete`:{if(warn){let e=await a.dialogs.confirm(title)}let x=await del(t);}",
   ].join(";");
@@ -603,8 +692,9 @@ test("action bindings reject ambiguous handlers, mismatched stores and swapped o
     discardDraft: "discard",
     canOperate: "env=>access(env,scope)",
     canArchive: "idle",
+    canMarkUnread: "r",
   });
-  assert.equal(actions.bindings, "archiveThread:arc,deleteThread:del,confirmArchive:ask,confirmDelete:warn");
+  assert.equal(actions.bindings, "pin:pin,unpin:unpin,unread:y,archiveThread:arc,deleteThread:del,confirmArchive:ask,confirmDelete:warn");
   assert.throws(() => sidebarActions(sample + sample, "store"), /thread actions/);
   assert.throws(() => sidebarActions(sample, "different"), /store mismatch/);
   assert.throws(() => sidebarActions(sample.replace("await arc", "await del"), "store"), /action mismatch/);

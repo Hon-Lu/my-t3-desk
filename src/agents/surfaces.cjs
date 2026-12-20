@@ -95,14 +95,67 @@ function createSurfaceState(api, native, panels) {
   return { show, close, sync, mount, subscribe, get: () => snapshot };
 }
 
-// The actual space varies with titlebar controls, panel width and scale.
-// Measure the fixed items, never the scrolling list or our own buttons:
-// wrapping the strip must not change the input to this decision.
-function pinLayout(available, count, reader) {
+// Keep the existing density thresholds, but never leave a scrolling strip
+// on the first row. Its intrinsic width is independent of the scroll arrows.
+function pinLayout(available, count, reader, fits = () => true) {
   const space = available - (reader ? 50 : 0);
   if (space < (count ? 156 : 94)) return "stack";
-  if (space < (count ? 280 : 204) || (reader && space < 360)) return "icons";
-  return "labels";
+  if (space >= (count ? 280 : 204) && (!reader || space >= 360) && fits("labels")) return "labels";
+  return fits("icons") ? "icons" : "stack";
+}
+
+function observePinLayout(row, count, reader) {
+  const view = row.ownerDocument.defaultView;
+  const bar = row.parentElement;
+  const fixed = [...bar.children].slice(2);
+  const strip = row.nextElementSibling;
+  const tabs = strip?.querySelector('[data-right-panel-tab-list] [data-slot="scroll-area-viewport"]')?.firstElementChild;
+  // Measure each pin style only on demand. A resize should not have to
+  // expand the labels again just to decide whether to keep the icons.
+  const widths = {};
+  const measure = () => {
+    const css = view.getComputedStyle(bar);
+    const gap = parseFloat(css.columnGap) || 0;
+    const scale = parseFloat(view.getComputedStyle(row.ownerDocument.documentElement).fontSize) / 16;
+    let room = bar.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight);
+    for (const item of fixed) {
+      const style = view.getComputedStyle(item);
+      if (style.position === "fixed" || style.display === "none") continue;
+      room -= item.getBoundingClientRect().width + parseFloat(style.marginLeft) + parseFloat(style.marginRight) + gap;
+    }
+    const remaining = room - gap - (tabs?.getBoundingClientRect().width || 0);
+    const fits = mode => {
+      if (widths[mode] == null || row.dataset.layout === mode) {
+        if (row.dataset.layout !== mode) row.dataset.layout = mode;
+        widths[mode] = row.getBoundingClientRect().width / scale;
+      }
+      return widths[mode] * scale <= remaining;
+    };
+    const layout = pinLayout(room / scale, count, reader, fits);
+    if (row.dataset.layout !== layout) row.dataset.layout = layout;
+    // Window controls occupy only the top row. Return their inset to the
+    // tabs below, keeping the usual panel edge clear.
+    if (layout === "stack") strip?.style.setProperty("--mta-inset", css.paddingRight);
+  };
+  // Wrapping changes the observed bar's own height. Apply the next layout
+  // outside the observer and coalesce resize events during a splitter drag.
+  let frame;
+  const observer = new view.ResizeObserver(() => {
+    frame ??= view.requestAnimationFrame(() => {
+      frame = undefined;
+      measure();
+    });
+  });
+  observer.observe(bar);
+  observer.observe(row);
+  if (tabs) observer.observe(tabs);
+  for (const item of fixed) observer.observe(item);
+  measure();
+  return () => {
+    observer.disconnect();
+    if (frame != null) view.cancelAnimationFrame(frame);
+    strip?.style.removeProperty("--mta-inset");
+  };
 }
 
 function createSurfaces(api, native, panels, glyphs) {
@@ -127,22 +180,8 @@ function createSurfaces(api, native, panels, glyphs) {
     React.useLayoutEffect(() => {
       const row = pins.current;
       if (!row) return;
-      const bar = row.parentElement;
-      const fixed = [...bar.children].slice(2);
-      const measure = () => {
-        const css = getComputedStyle(bar);
-        let room = bar.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight);
-        for (const item of fixed) {
-          if (getComputedStyle(item).position !== "fixed") room -= item.offsetWidth;
-        }
-        row.dataset.layout = pinLayout(room / parseFloat(getComputedStyle(document.documentElement).fontSize) * 16, count, reader);
-      };
-      const observer = new ResizeObserver(measure);
-      observer.observe(bar);
-      for (const item of fixed) observer.observe(item);
-      measure();
-      return () => observer.disconnect();
-    }, [page?.key, reader, count, props.mode, !!props.layoutControls, !!props.maximized]);
+      return observePinLayout(row, count, reader);
+    }, [page, active, count, props.open, props.mode, !!props.layoutControls, !!props.maximized]);
     if (!page) return null;
     const item = (kind, label, path) => {
       const selected = active === kind, count = kind === "tasks" && page.count;
@@ -191,4 +230,4 @@ function createSurfaces(api, native, panels, glyphs) {
   return { ...state, Scope: context.Provider, Tabs, Body };
 }
 
-module.exports = { createSurfaces, createSurfaceState, pinLayout };
+module.exports = { createSurfaces, createSurfaceState, pinLayout, observePinLayout };

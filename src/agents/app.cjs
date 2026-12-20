@@ -54,15 +54,17 @@ function groupedChatKeys(groups) {
   const keys = new Set();
   for (const [agent, rows] of groups) {
     for (const item of rows) {
-      if (item.running || item.pending) continue;
+      if (item.running || item.pending || (item.signal && item.signal.kind !== "done")) continue;
       keys.add(item.draftId ? "draft:" + item.draftId : agent.environmentId + ":" + item.id);
     }
   }
   return keys;
 }
 
-function chatMenuItems(row, confirmDelete) {
-  const items = [{ id: "main", label: "Make main" }];
+function chatMenuItems(row, confirmDelete, isMain = false, shortcuts = []) {
+  const items = [...shortcuts];
+  if (isMain) return items;
+  items.push({ id: "main", label: "Make main", separatorBefore: items.length > 0 });
   if (!row.draftId)
     items.push({
       id: "archive",
@@ -102,7 +104,7 @@ function install(native, modules) {
     () => ui,
     schedule,
     toast,
-    modules.readMemories
+    modules
   );
   Object.assign(api, { locale, translate: t });
   const bridge = modules.createBridge(api, native, modules);
@@ -110,7 +112,9 @@ function install(native, modules) {
   api.save = async input => {
     const previous = input.id && api.agents().find(a => a.id === input.id);
     await save(input);
-    if (previous && input.tools === false) await bridge.disable(previous);
+    if (previous && JSON.stringify(previous.excludedFolders ?? []) !== JSON.stringify(input.excludedFolders ?? [])) {
+      await bridge.syncFolders(api.agents().find(a => a.id === input.id));
+    }
   };
   api.taskActivity = modules.createTaskActivity(native, schedule, modules);
   api.taskTrial = modules.createTaskTrial(native, modules);
@@ -119,12 +123,15 @@ function install(native, modules) {
   api.taskHistory = bridge;
   api.taskRules = modules;
   api.memoryReference = bridge.referenceId;
-  api.toolsAvailable = bridge.available;
   const setup = modules.createSetup(api);
   Object.assign(api, {
     avatar: setup.avatar,
     projectMark: setup.projectMark,
     railIcon: icon,
+    sidebarThreads: (a) => api.threads(a, (row) => modules.chatSignal(native.sidebar, row, ui.gt, t)),
+    signalBadge: modules.signalBadge,
+    startTaskDrag: (event, task, insert) => modules.startTaskDrag(native.sidebar, event, task, insert),
+    signalSummary: (rows) => modules.signalSummary(rows, t),
     age: (date) => age(date, cn()),
     popup,
     undoNotice(title, undo) {
@@ -257,17 +264,32 @@ function install(native, modules) {
     return popup(e, b, a, items);
   }
   function threadMenu(e, b, a, row) {
-    const items = chatMenuItems(row, ui.confirmDelete !== false).map((item) => ({
+    const shortcuts = () => modules.chatShortcuts(native, api, a, row);
+    const items = chatMenuItems(row, ui.confirmDelete !== false, a.main === row.id, shortcuts()).map((item) => ({
       ...item,
-      run: () => (item.id === "main" ? api.makeMain(a, row.id) : api.closeChat(a, row, item.id)),
+      run() {
+        if (["pin", "unpin", "unread"].includes(item.id)) {
+          if (!shortcuts().some(next => next.id === item.id && !next.disabled))
+            throw new Error("Chat changed.");
+          return ui[item.id]({ environmentId: a.environmentId, threadId: row.id });
+        }
+        if (item.id === "main") return api.makeMain(a, row.id);
+        return api.closeChat(a, row, item.id);
+      },
     }));
-    return popup(e, b, a, items);
+    if (items.length) return popup(e, b, a, items);
   }
   function chevron(folded) {
     const node = icon("down");
     node.classList.add("mta-chevron", "transition-transform");
     if (folded) node.classList.add("-rotate-90");
     return node;
+  }
+  function appendSummary(button, rows) {
+    const summary = api.signalSummary(rows);
+    if (!summary) return;
+    button.append(summary);
+    button.setAttribute("aria-label", button.getAttribute("aria-label") + " · " + summary.title);
   }
   function renderRail(groups, active) {
     const folded = api.store("collapsed") === true;
@@ -289,7 +311,9 @@ function install(native, modules) {
       "focus-visible:ring-inset focus-visible:ring-ring/70 px-2 text-sidebar-muted-foreground";
     toggle.dataset.fold = "agents";
     toggle.removeAttribute("title");
-    toggle.append(el("span", "min-w-0 truncate", t("Agents")), el("span", "flex-1"), chevron(folded));
+    toggle.append(el("span", "min-w-0 truncate", t("Agents")), el("span", "flex-1"));
+    if (folded) appendSummary(toggle, groups.flatMap(([, rows]) => rows));
+    toggle.append(chevron(folded));
     toggle.setAttribute("aria-expanded", String(!folded));
     cap.append(
       toggle,
@@ -319,7 +343,9 @@ function install(native, modules) {
               : total + " project" + (total === 1 ? "" : "s")
           )
         );
-        open.append(caption, chevron(a.fold));
+        open.append(caption);
+        if (a.fold) appendSummary(open, rows);
+        open.append(chevron(a.fold));
         head.append(open);
         menuButton(head, "mta-small", a.name, (e, b) => agentMenu(e, b, a, rows));
         rail.append(head);
@@ -330,13 +356,19 @@ function install(native, modules) {
           const row = el("div", "mta-chat-row");
           const main = button("mta-chat", t.title, null, () => chat(() => api.openThread(t.id)));
           main.dataset.thread = t.id;
+          if (!t.draftId) main.addEventListener("pointerdown", (event) =>
+            modules.startChatDrag(native.sidebar, event, api, a, t));
           if (active === t.id) main.setAttribute("aria-current", "page");
           main.append(icon(t.provider), el("span", "mta-clip", t.title));
-          if (t.pending || t.running) main.append(el("span", "mta-state", t.pending ? "!" : "●"));
+          if (t.signal) {
+            main.title = t.title + " · " + t.signal.label;
+            main.setAttribute("aria-label", main.title);
+            main.append(api.signalBadge(t.signal));
+          }
           if (isMain) main.append(el("small", "mta-main", api.translate("main")));
           main.append(el("small", "mta-when", t.draftId ? api.translate("Draft") : age(t.time, cn())));
           row.append(main);
-          if (!isMain)
+          if (!isMain || !t.draftId)
             menuButton(row, "mta-chat-options", t.title, (e, b) => threadMenu(e, b, a, t));
           list.append(row);
         }
@@ -406,7 +438,7 @@ function install(native, modules) {
         '[data-app-sidebar] [data-sidebar="group"], [data-sidebar="sidebar"] [data-sidebar="group"]'
       );
       if (section && rail.parentNode !== section.parentElement) section.after(rail);
-      const groups = api.agents().map((a) => [a, api.threads(a)]);
+      const groups = api.agents().map((a) => [a, api.sidebarThreads(a)]);
       const active = api.activeId(),
         ctx = api.current();
       bridge.observe(ctx);
@@ -426,8 +458,14 @@ function install(native, modules) {
     if (!ready) {
       ready = true;
       const watch = (atom) => native.registry.subscribe(atom, schedule);
-      watch(native.projectAtoms.projectsAtom);
+      native.registry.subscribe(native.projectAtoms.projectsAtom, () => {
+        schedule();
+        setup.refresh();
+      });
       watch(native.shells.threadShellsAtom);
+      native.sidebar.visits.subscribe((next, prev) => {
+        if (next.threadLastVisitedAtById !== prev.threadLastVisitedAtById) schedule();
+      });
       watch(native.present.providersByEnvironmentAtom);
       watch(native.present.serverConfigsAtom);
       native.drafts.subscribe((s, b) => {

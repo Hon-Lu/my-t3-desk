@@ -35,6 +35,46 @@ function taskService(session) {
   const log = path.join(session.root, "events");
   const pending = path.join(session.root, "pending", encodeURIComponent(session.thread));
   const store = taskStore(session.root);
+  function publish(event, existing, runId, reply) {
+    const { task } = event;
+    const delivered = !!reply;
+    if (reply) {
+      task.versions.push(reply);
+      task.state = "active";
+      delete task.manualLink;
+    }
+    recordRun(task, existing, runId, delivered);
+    if (delivered && session.historyRuns) captureRunHistory(task, session.historyRuns);
+    // Read visible titles and reports from T3 when the panel opens.
+    const work = task.runs.filter(run => !run.version ||
+      (delivered && run.version === task.versions.length));
+    const snapshot = session.assignments?.(work.map(run => run.id), reply?.at) || new Map();
+    task.runs = task.runs.map(run => snapshot.has(run.id)
+      ? { ...run, nodes: snapshot.get(run.id) } : run);
+    const target = file(log, event.token);
+    fs.mkdirSync(log, { recursive: true });
+    const tmp = target + "." + randomUUID() + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify({ ...event, spool: 2 }), { flag: "wx", mode: 0o600 });
+    fs.renameSync(tmp, target);
+  }
+  function linked(reply) {
+    return store.select({ thread: session.thread, mode: "all", reply: reply.id }).total > 0;
+  }
+
+  // The existing discovery check reads one page of open cards in this chat.
+  // Only an unresolved delivery can require a lookup in its original run.
+  function maintain() {
+    const { tasks } = store.select({ thread: session.thread });
+    const candidates = tasks.filter(t => t.manualLink && t.state !== "ask" && t.runId);
+    if (!candidates.length || read(pending).length) return;
+    for (const prior of candidates) {
+      const reply = session.retryDelivery(prior);
+      if (!reply || reply.at < prior.versions.at(-1)?.at || linked(reply)) continue;
+      const task = { ...prior, versions: prior.versions.slice(), updatedAt: Math.max(Date.now(), prior.updatedAt + 1) };
+      publish(taskEvent(randomUUID(), prior, task, "agent"), prior, prior.runId, reply);
+    }
+  }
+
   function reconcile() {
     if (!fs.existsSync(pending)) return false;
     session.context();
@@ -53,30 +93,12 @@ function taskService(session) {
           const [existing] = store.select({ id: event.id, thread: session.thread }).tasks;
           // A late delivery must never reopen a task the user has closed.
           if (existing?.state !== "done" && (existing?.updatedAt ?? null) === event.before) {
-            const before = event.task.versions.length;
-            if (result.reply) {
-              if (!store.select({ thread: session.thread, mode: "all", reply: result.reply.id }).total) {
-                event.task.versions.push(result.reply);
-                event.task.state = "active";
-              } else result.manual = true;
-            }
-            if (result.manual) {
-              if (existing && existing.state !== "done") event.task.state = existing.state;
+            const reply = result.reply && !linked(result.reply) ? result.reply : null;
+            if (result.manual || (result.reply && !reply)) {
+              if (existing) event.task.state = existing.state;
               event.task.manualLink = true;
             }
-            const delivered = event.task.versions.length > before;
-            recordRun(event.task, existing, item.runId, delivered);
-            if (delivered && session.historyRuns) captureRunHistory(event.task, session.historyRuns);
-            // Read visible titles and reports from T3 when the panel opens.
-            const work = event.task.runs.filter(run => !run.version ||
-              (delivered && run.version === event.task.versions.length));
-            const snapshot = session.assignments?.(work.map(run => run.id), delivered && result.reply.at) || new Map();
-            event.task.runs = event.task.runs.map(run => snapshot.has(run.id)
-              ? { ...run, nodes: snapshot.get(run.id) } : run);
-            fs.mkdirSync(log, { recursive: true });
-            const tmp = target + "." + randomUUID() + ".tmp";
-            fs.writeFileSync(tmp, JSON.stringify({ ...event, spool: 2 }), { flag: "wx", mode: 0o600 });
-            fs.renameSync(tmp, target);
+            publish(event, existing, item.runId, reply);
           }
         }
       }
@@ -141,6 +163,6 @@ function taskService(session) {
     return { receipt, id: task.id, revision: task.updatedAt, pending: true,
       ...(input.state === "deliver" && { next: "Give the user the final delivery in this turn. Acceptance belongs to the user." }) };
   }
-  return { list, update, reconcile, maintain: store.maintain };
+  return { list, update, reconcile, maintain };
 }
 module.exports = { taskService };
