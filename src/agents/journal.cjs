@@ -129,8 +129,41 @@ function taskEvent(token, previous, next, by = "user") {
     at: next?.updatedAt ?? Math.max(Date.now(), previous.updatedAt + 1), task: next };
 }
 
-function replayTasks(events, base = []) {
-  const items = new Map(base.map(t => [t.id, t])), seen = new Set(), removed = new Set(), conflicts = [];
+const stoppedLimit = 3;
+function validStop(task) {
+  return validTask(task) && task.state !== "done" && task.closedAt == null &&
+    Number.isSafeInteger(task.stoppedAt) && task.stoppedAt > task.updatedAt;
+}
+
+function stopOrder(a, b) {
+  return b.stoppedAt - a.stoppedAt || a.id.localeCompare(b.id);
+}
+
+function recentStops(tasks, thread) {
+  return tasks.filter(t => t.threadId === thread && validStop(t)).sort(stopOrder).slice(0, stoppedLimit);
+}
+
+// A resume is a user instruction against one removal, never a replacement
+// snapshot supplied by a caller. The original run and version links stay intact.
+function resumeEvent(token, stopped) {
+  return { token, by: "user", id: stopped.id, threadId: stopped.threadId,
+    before: stopped.stoppedAt, at: Math.max(Date.now(), stopped.stoppedAt + 1), resume: true, task: null };
+}
+
+function replayTasks(events, base = [], stopped = []) {
+  const items = new Map(base.map(t => [t.id, t])), seen = new Set(), conflicts = [];
+  // Cap the menu at each stop, including when several stops and a resume are
+  // replayed together. Evicted IDs still block stale imports and agent updates.
+  const removed = new Set(), menus = new Map();
+  function remember(task) {
+    const rows = menus.get(task.threadId) || [];
+    rows.push(task);
+    rows.sort(stopOrder);
+    if (rows.length > stoppedLimit) rows.pop();
+    menus.set(task.threadId, rows);
+    removed.add(task.id);
+  }
+  for (const task of stopped) if (validStop(task)) remember(task);
   const closed = new Set(base.filter(task => task.state === "done").map(task => task.id));
   // An explicit user action wins over an agent update from the same revision.
   const userFirst = new Set(events.filter(e => e?.by === "user" && e.before != null &&
@@ -142,11 +175,26 @@ function replayTasks(events, base = []) {
     if (seen.has(token)) continue;
     seen.add(token);
     const current = items.get(id);
+    if (entry.resume) {
+      const rows = menus.get(threadId);
+      const saved = rows?.find(t => t.id === id);
+      if (by !== "user" || current || !saved || closed.has(id) || task !== null ||
+          saved.threadId !== threadId || saved.stoppedAt !== before || !Number.isSafeInteger(at) ||
+          at <= before || typeof token !== "string") {
+        conflicts.push(token);
+        continue;
+      }
+      const { stoppedAt, ...original } = saved;
+      items.set(id, { ...original, updatedAt: at });
+      removed.delete(id);
+      rows.splice(rows.indexOf(saved), 1);
+      continue;
+    }
     // Legacy acceptance could be undone. Preserve that history while sealing new closures.
     if (closed.has(id) || current?.closedAt != null || !["agent", "user", "import"].includes(by) || typeof token !== "string" ||
         !Number.isSafeInteger(at) || removed.has(id) || (current?.updatedAt ?? null) !== before ||
         (current && (at <= before || current.threadId !== threadId)) ||
-        (task !== null && (!validTask(task) || task.id !== id || task.updatedAt !== at || task.threadId !== threadId)) ||
+        (task !== null && (task.stoppedAt != null || !validTask(task) || task.id !== id || task.updatedAt !== at || task.threadId !== threadId)) ||
         (by === "agent" && (!task || task.state === "done" ||
           userFirst.has(JSON.stringify([id, before])) ||
           (current?.versions ?? []).some((v, i) => JSON.stringify(v) !== JSON.stringify(task.versions[i])) ||
@@ -155,7 +203,8 @@ function replayTasks(events, base = []) {
       continue;
     }
     if (task === null) {
-      removed.add(id);
+      if (by === "user" && current && current.state !== "done") remember({ ...current, stoppedAt: at });
+      else removed.add(id);
       items.delete(id);
     } else {
       // Older journals contain only the last run per event. Recover transitions
@@ -169,7 +218,8 @@ function replayTasks(events, base = []) {
       } else items.set(id, task);
     }
   }
-  return { items: [...items.values()].sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)), conflicts };
+  return { items: [...items.values()].sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)),
+    stopped: [...menus.values()].flat(), conflicts };
 }
 
-module.exports = { taskKey, revision, validTask, taskRuns, recordRun, historyLimit, captureRunHistory, taskEvent, replayTasks, acceptedAt, archived, retention, matches, shard };
+module.exports = { taskKey, revision, validTask, taskRuns, recordRun, historyLimit, captureRunHistory, taskEvent, resumeEvent, replayTasks, validStop, recentStops, stoppedLimit, acceptedAt, archived, retention, matches, shard };

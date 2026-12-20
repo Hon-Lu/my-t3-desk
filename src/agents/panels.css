@@ -138,6 +138,41 @@
     border-top: 1px solid var(--p-edge);
   }
   .mta-p-note { color: var(--p-dim); line-height: 18px; font-size: 12px; }
+  &:has(.mta-p-track-menu) { position: relative; }
+  .mta-p-track-menu {
+    position: absolute;
+    z-index: 4;
+    bottom: var(--track-bottom);
+    inset-inline-end: 10px;
+    width: min(354px, calc(100% - 20px));
+    max-height: calc(100% - var(--track-bottom) - 8px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 5px;
+    border: 1px solid var(--p-edge);
+    border-radius: var(--radius-lg, 10px);
+    background: var(--popover, var(--background));
+    color: var(--popover-foreground, var(--p-fg));
+    box-shadow: 0 4px 18px #0002;
+    scrollbar-width: thin;
+  }
+  button.mta-p-track-option {
+    width: 100%;
+    padding: 8px 10px;
+    color: inherit;
+    font-size: 13px;
+    line-height: 18px;
+    font-weight: 400;
+  }
+  button.mta-p-track-option:first-child { font-weight: 500; }
+  .mta-p-track-label {
+    margin: 4px -5px 0;
+    padding: 10px 15px 4px;
+    border-top: 1px solid var(--p-edge);
+    color: var(--p-dim);
+    font-size: 12px;
+  }
+  .mta-p-track-menu .mta-p-note { margin: 5px 10px 7px; }
   .mta-p-warning, .mta-p-confirm, .mta-p-hint {
     padding: 12px 0 4px;
     margin-top: 16px;

@@ -144,6 +144,23 @@ test("migrates old cards once, survives offline user edits, then receives a deli
   assert.deepEqual(d.api.store(k), []);
 });
 
+test("local stops survive enrolling the agent, without importing them into the visible list", async () => {
+  const { api, a, bridge, request, files } = harness();
+  const ctx = { agent: a, environmentId: "local", thread: { id: "t" } };
+  api.current = () => ctx;
+  const card = { id: "manual", threadId: "t", threadTitle: "Test", title: "A", versions: [], state: "ask", updatedAt: 33 };
+  bridge.record(ctx, card, null);
+  const [before] = await bridge.stopped(ctx);
+  await bridge.prepareTurn(request);
+  const restart = createBridge(api, { defaults: { runtime: { environment: "local" } },
+    files: { writeFile: "write", readFile: "read", listEntries: "list" } }, journal);
+  assert.deepEqual(await restart.stopped(ctx), [before]);
+  assert.deepEqual(api.store(journal.taskKey("agent", "local")), []);
+  assert.equal([...files.keys()].filter(k => k.includes("/events/")).length, 2);
+  const restored = await restart.resume(ctx, before);
+  assert.deepEqual(restored, { ...card, updatedAt: restored.updatedAt });
+});
+
 test("task replay rejects agent self-acceptance, erasure, version rewrite and stale or duplicate events", () => {
   const base = { id: "one", threadId: "t", threadTitle: "Chat", title: "Task", state: "check",
     updatedAt: 100, versions: [{ id: "msg1", rev: "a", at: 77, acceptedAt: null }] };

@@ -2143,6 +2143,130 @@ test("pin pages preserve drafts, filters, details and scroll through tab switche
   assert.deepEqual(actions, []);
 });
 
+test("failing to save a stop keeps the original task available", () => {
+  const { api, model, ctx } = fixture();
+  const task = model.change(ctx, input, "create", first);
+  api.taskChanged = () => { throw Error("quota"); };
+  assert.throws(() => model.change(ctx, task, "remove"), /quota/);
+  assert.deepEqual(model.tasks(ctx), [task]);
+});
+
+test("footer Track offers the previous three cards, without changing bookmarks, versions or the New task form", async t => {
+  const { api, ctx, model, messages, host, panels, show, actions } = dock(t);
+  const journal = require("../src/agents/journal.cjs");
+  ctx.agent.environmentId = ctx.environmentId;
+  const bridge = require("../src/agents/bridge.cjs").createBridge(api, { defaults: {} }, journal);
+  api.taskHistory = bridge;
+  api.taskChanged = bridge.record;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const enter = async () => { host.find("Track latest reply").click(); await settle(); };
+  messages.push(first, second);
+  show("tasks");
+  await enter();
+  assert.ok(host.find("Task name") || host.find("input"));
+  host.find("Cancel").click();
+  const task = model.change(ctx, input, "create", first);
+  const now = Date.now();
+  const candidates = Array.from({ length: 4 }, (_, i) => ({ ...task, id: String(i), title: "Draft " + i,
+    updatedAt: now + i }));
+  for (const row of candidates) api.taskChanged(ctx, row, null);
+  show("tasks");
+  await enter();
+  const menu = host.find("mta-p-track-menu");
+  assert.equal(menu.getAttribute("role"), "menu");
+  assert.ok(menu.find("New task…") && menu.find("mta-p-vtag"));
+  const choices = menu.querySelectorAll(".mta-p-track-option");
+  assert.equal(choices.length, 4);
+  assert.match(choices[1].title, /Draft 3 · v1/);
+  assert.match(choices[3].title, /Draft 1 · v1/);
+  assert.equal(document.activeElement, choices[0]);
+  const key = key => menu.dispatchEvent(Object.assign(new Event("keydown"), { key }));
+  key("ArrowUp");
+  assert.equal(document.activeElement, choices[3]);
+  key("Escape");
+  assert.equal(host.find("mta-p-track-menu"), undefined);
+  assert.equal(document.activeElement, host.find("Track latest reply"));
+  await enter();
+  host.find("New task…").click();
+  await settle();
+  assert.equal(host.find("input").value, ctx.thread.title);
+  assert.match(host.textContent, /Link this reply to/);
+  assert.match(host.textContent, /Second response/);
+  host.find("Cancel").click();
+  await panels.track(second);
+  assert.ok(host.find("input"));
+  assert.equal(host.find("mta-p-track-menu"), undefined);
+  host.find("Cancel").click();
+  await enter();
+  host.find("mta-p-track-menu").querySelectorAll(".mta-p-track-option")[1].click();
+  await settle();
+  const restored = model.tasks(ctx).find(t => t.id === "3");
+  assert.deepEqual(restored.versions, task.versions);
+  assert.ok(!model.alreadyLinked(ctx, second));
+  assert.ok(host.find("Back to list"));
+  assert.match(host.textContent, /Draft 3/);
+  assert.deepEqual(actions, []);
+  host.find("Back to list").click();
+  await enter();
+  panels.suspend();
+  assert.equal(getEventListeners(document, "pointerdown").length, 0);
+  assert.equal(getEventListeners(document, "focusin").length, 0);
+});
+
+test("first Track click survives a simultaneous store refresh and rejects a detached menu button", async t => {
+  const { api, ctx, panels, show, host, actions } = dock(t);
+  let version = 1;
+  api.taskHistory = {
+    version: () => version, release() {},
+    async stopped() {
+      version++;
+      show("tasks");
+      return [{ id: "old", title: "Old", threadId: ctx.thread.id, stoppedAt: 123, versions: [] }];
+    },
+    resume() { assert.fail("A detached button cannot restore anything"); },
+  };
+  show("tasks");
+  host.find("Track task").click();
+  await new Promise(resolve => setImmediate(resolve));
+  const option = host.find("mta-p-track-menu").querySelectorAll(".mta-p-track-option")[1];
+  assert.doesNotMatch(option.title, /v0/);
+  document.dispatchEvent(new Event("pointerdown"));
+  assert.equal(host.find("mta-p-track-menu"), undefined);
+  option.click();
+  assert.deepEqual(actions, []);
+  panels.suspend();
+});
+
+test("Track recovers from an unreadable menu, ignores a late lookup and keeps explicit bookmarks direct", async t => {
+  const { api, ctx, panels, show, host, actions, messages } = dock(t);
+  let lookups = 0, finish;
+  api.taskHistory = {
+    version: () => 1, release() {}, history: async () => [],
+    async stopped() {
+      if (++lookups === 1) throw Error("unavailable");
+      return new Promise(resolve => { finish = resolve; });
+    },
+  };
+  show("tasks");
+  host.find("Track task").click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(actions, ["unavailable"]);
+  assert.ok(host.find("input"));
+  host.find("Cancel").click();
+  host.find("Track task").click();
+  ctx.thread.id = "different";
+  show("tasks");
+  finish([]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(host.find("input"), undefined);
+  ctx.thread.id = "chat";
+  messages.push(first);
+  show("tasks");
+  await panels.track(first);
+  assert.equal(lookups, 2);
+  assert.ok(host.find("input"));
+});
+
 test("suspended state is scoped to the environment, agent, chat and provider instance", (t) => {
   const { ctx, panels, host, show } = dock(t);
   for (const change of [

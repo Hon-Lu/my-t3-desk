@@ -402,13 +402,18 @@ function createPanelModel(api) {
     } else if (action !== "remove" && action !== "create") {
       throw new Error(t("This action is unavailable.", "此操作暂不可用。"));
     }
-    task.updatedAt = Math.max(Date.now(), (task.updatedAt || 0) + 1);
+    if (action !== "remove") task.updatedAt = Math.max(Date.now(), (task.updatedAt || 0) + 1);
     if (message) rules.recordRun(task, previous, message.runId, true);
     if (action === "accept") task.closedAt = task.versions.at(-1).acceptedAt = task.updatedAt;
     if (message || action === "accept") api.taskActivity?.capture?.(task);
     const others = items.filter((item) => item.id !== task.id);
     api.store(key(ctx, "tasks-v1"), action === "remove" ? others : [task, ...others]);
-    api.taskChanged?.(ctx, previous, action === "remove" ? null : task);
+    try { api.taskChanged?.(ctx, previous, action === "remove" ? null : task); }
+    catch (e) {
+      // A quota error must not turn a stop into a permanent local deletion.
+      if (action === "remove") api.store(key(ctx, "tasks-v1"), items);
+      throw e;
+    }
     return task;
   }
 
@@ -841,7 +846,7 @@ function createPanels(api) {
       folds = new Map(), delivery = null, trialTop = null,
       group = null, search = "", find = false, modified = false, unreadOnly = false, zeros = false,
       archivePage = 0, scroll = 0 } = page;
-    let history, historyVersion, loadingHistory, historyError;
+    let history, historyVersion, loadingHistory, historyError, dismissTrack, openingTrack;
     let memory = kind === "memory" ? feed?.index : null;
     const provider = providers[ctx.thread?.provider];
     function snapshot() {
@@ -858,6 +863,7 @@ function createPanels(api) {
     const regions = new Map(), openRows = new Map(), moving = new Map();
     const view = { kind, root, identity, locale, sync, refresh, track, snapshot, visible: new Set(),
       release: kind === "tasks" ? () => {
+        dismissTrack?.();
         stopMotion();
         observer?.disconnect();
         replyObserver?.disconnect();
@@ -896,7 +902,8 @@ function createPanels(api) {
           return;
         }
       }
-      if (!translated && tracking) return;
+      // The first lookup may refresh the task store while the anchor is in use.
+      if (!translated && (tracking || openingTrack || dismissTrack)) return;
       refreshAfterFold = false;
       lastActivity = activity?.version;
       lastReplies = api.taskReplies?.version;
@@ -1084,6 +1091,7 @@ function createPanels(api) {
       stopMotion();
       regions.clear();
       openRows.clear();
+      dismissTrack?.();
       header();
       footer.replaceChildren();
       afterMeasure = null;
@@ -1163,7 +1171,7 @@ function createPanels(api) {
 
     function refresh() {
       if (kind === "tasks") {
-        if (current() && foreground() && !busy && !tracking && !selected && taskUnread.has(category)) paint();
+        if (current() && foreground() && !busy && !tracking && !dismissTrack && !selected && taskUnread.has(category)) paint();
         return;
       }
       if (document.visibilityState !== "hidden" && !busy) load(true);
@@ -1438,6 +1446,93 @@ function createPanels(api) {
       if (!done) category = model.bucket(updated);
       setSelected(done ? null : updated.id);
       api.changed();
+    }
+
+    async function resumeTask(snapshot) {
+      busy = true;
+      try {
+        const card = await api.taskHistory.resume(ctx, snapshot);
+        if (!current()) return;
+        category = model.bucket(card);
+        setSelected(card.id);
+        api.changed();
+      } catch (e) { report(e); }
+      finally { busy = false; }
+    }
+
+    // Only the footer offers recovery. An explicit reply bookmark and Add
+    // version keep their own targets and never silently attach a new reply.
+    async function openTrack(trigger) {
+      if (dismissTrack) return dismissTrack(true);
+      if (!api.taskHistory?.stopped) return track();
+      openingTrack = busy = true;
+      trigger.setAttribute("aria-busy", "true");
+      let rows;
+      try { rows = await api.taskHistory.stopped(ctx); }
+      catch (e) { report(e); }
+      finally {
+        openingTrack = busy = false;
+        trigger.removeAttribute("aria-busy");
+      }
+      if (!current() || selected || tracking || !footer.contains(trigger)) return;
+      if (!rows?.length) return track();
+
+      const menu = div("mta-p-track-menu");
+      const label = t("Resume tracking", "恢复跟踪");
+      menu.setAttribute("role", "menu");
+      menu.setAttribute("aria-label", t("Track task", "跟踪任务"));
+      const events = new AbortController();
+      const close = (focus = false) => {
+        events.abort();
+        menu.remove();
+        dismissTrack = null;
+        trigger.setAttribute("aria-expanded", "false");
+        if (focus) trigger.focus({ preventScroll: true });
+        if (current()) api.changed();
+      };
+      const options = [];
+      function option(title, run, ...children) {
+        const entry = button(title, () => {
+          if (dismissTrack !== close) return;
+          close();
+          run().catch(report);
+        }, "mta-p-track-option", ...children);
+        entry.setAttribute("role", "menuitem");
+        entry.tabIndex = -1;
+        options.push(entry);
+        menu.append(entry);
+      }
+      const fresh = t("New task…", "新建任务…");
+      option(fresh, () => track(), icon("plus"), fresh);
+      menu.append(div("mta-p-row mta-p-track-label", icon("history"), label));
+      for (const task of rows) {
+        const v = task.versions.length ? "v" + task.versions.length : "";
+        const time = relative(task.stoppedAt);
+        option([label, task.title, v, time].filter(Boolean).join(" · "), () => resumeTask(task),
+          name(task.title), v && span("mta-p-vtag", v), span("mta-p-time", time));
+      }
+      menu.append(note(t("Keeps the original versions. No reply is added.", "保留原有版本，不添加新回复。")));
+      menu.addEventListener("keydown", e => {
+        const i = options.indexOf(document.activeElement);
+        if (e.key === "Tab") return close(true);
+        if (!["Escape", "ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+        e.stopPropagation();
+        e.preventDefault();
+        if (e.key === "Escape") return close(true);
+        const index = e.key === "Home" ? 0 : e.key === "End" ? options.length - 1 :
+          (i + (e.key === "ArrowDown" ? 1 : -1) + options.length) % options.length;
+        options[index].focus();
+      });
+      const outside = e => {
+        if (!menu.contains(e.target) && !trigger.contains(e.target)) close();
+      };
+      for (const type of ["pointerdown", "focusin"])
+        document.addEventListener(type, outside, { capture: true, signal: events.signal });
+      dismissTrack = close;
+      trigger.setAttribute("aria-expanded", "true");
+      menu.style.setProperty("--track-bottom", footer.offsetHeight + 4 + "px");
+      footer.append(menu);
+      options[0].focus({ preventScroll: true });
     }
 
     async function track(message, versionTask) {
@@ -2666,8 +2761,10 @@ function createPanels(api) {
       const stop = region("stop", div("mta-p-fold-body mta-p-stop"));
       const remove = link(t("Stop tracking", "停止跟踪"), event => {
         const cancel = link(t("Cancel", "取消"), click => transition(click, ["stop"], () => stop.replaceChildren(remove)));
-        const confirm = div("mta-p-confirm", note(t("Remove this task? Your chat stays intact.", "移除这项任务？原对话将保留。")),
-          div("mta-p-row", cancel, link(t("Remove task", "移除任务"), () => save(task, "remove"))));
+        const confirm = div("mta-p-confirm", note(t(
+          "Stop tracking? You can restore the three most recently stopped tasks from Track in the original chat.",
+          "停止跟踪？可从原对话的跟踪菜单恢复最近停止的三项任务。")),
+          div("mta-p-row", cancel, link(t("Stop tracking", "停止跟踪"), () => save(task, "remove"))));
         transition(event, ["stop"], () => stop.replaceChildren(confirm));
       });
       stop.append(remove);
@@ -2770,7 +2867,10 @@ function createPanels(api) {
       }
       const latest = model.latest(ctx.thread?.id);
       const fresh = latest && !model.alreadyLinked(ctx, latest);
-      const add = action(fresh ? t("Track latest reply", "跟踪最新回复") : t("Track task", "跟踪任务"), "plus", false, () => track());
+      const add = action(fresh ? t("Track latest reply", "跟踪最新回复") : t("Track task", "跟踪任务"), "plus", false,
+        (_, trigger) => openTrack(trigger).catch(report));
+      add.setAttribute("aria-haspopup", "menu");
+      add.setAttribute("aria-expanded", "false");
       add.disabled = !ctx.thread?.id;
       footer.append(name(ctx.thread?.title || t("Open a chat to track tasks", "打开对话以跟踪任务")), add);
     }
