@@ -187,9 +187,10 @@ function createSurfaces(api, native, panels, glyphs) {
       const selected = active === kind, count = kind === "tasks" && page.count;
       const memory = kind === "memory";
       const unread = memory ? page.unread : !count && (!selected || props.open === false) && page.taskUnread;
-      const notice = memory ? " · 有未读记忆" : " · 有任务更新";
-      const title = count ? label + " (" + count + ")" :
-        unread ? label + (page.locale === "zh" ? notice : " · Unread") : label;
+      const zh = page.locale === "zh";
+      const notice = !memory ? (zh ? "有任务更新" : "Unread") :
+        unread === "updated" ? (zh ? "有未读更新" : "Unread updates") : (zh ? "有新增记忆" : "New memories");
+      const title = count ? label + " (" + count + ")" : unread ? label + " · " + notice : label;
       const menu = (event) => {
         if (state.get()?.key === page.key) panels.memoryMenu(event, event.currentTarget);
       };
@@ -202,7 +203,7 @@ function createSurfaces(api, native, panels, glyphs) {
         onClick: () => state.show(kind, null, page.key),
       }, graphic(path), h("span", null, label),
         count ? h("small", { "data-compact": count > 9 ? "9+" : count }, count) : null,
-        unread ? h("i", { className: "mta-pin-unread", "aria-hidden": true }) : null);
+        unread ? h("i", { className: "mta-pin-unread", "data-change": memory ? unread : undefined, "aria-hidden": true }) : null);
       return h(Tooltip, { render: tab, label: title, side: "bottom" });
     };
     return h("div", { className: "mta-pins", ref: pins },

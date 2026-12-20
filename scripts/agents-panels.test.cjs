@@ -1152,7 +1152,7 @@ test("a missing chat with no deliveries can be closed explicitly from Working de
   assert.deepEqual(model.tasks(ctx)[0].versions, []);
 });
 
-test("the archive stays above Track outside the scrolling list and only on Accepted", async t => {
+test("Accepted replaces the chat and Track footer with a single fixed archive action", async t => {
   const { ctx, api, model, host, messages, show } = dock(t);
   messages.push(first, second);
   const card = model.change(ctx, input, "create", first);
@@ -1162,10 +1162,13 @@ test("the archive stays above Track outside the scrolling list and only on Accep
   show("tasks");
   assert(!host.find("Archived tasks"));
   host.find("Accepted").click();
-  const archive = host.find("mta-p-archive");
+  const archive = host.find("footer");
   assert.equal(host.find("mta-p-content").nextElementSibling, archive);
+  assert.equal(archive.children.length, 1);
   assert(archive.find("Archived tasks"));
-  assert(archive.nextElementSibling.find("Track latest reply"));
+  assert.match(archive.textContent, /After 30 days/);
+  assert(!archive.textContent.includes(ctx.thread.title));
+  assert(!host.find("Track latest reply"));
   host.find(card.title).click();
   assert(!host.find("Archived tasks"));
   host.find("Back to list").click();
@@ -1178,6 +1181,21 @@ test("the archive stays above Track outside the scrolling list and only on Accep
   assert(archive.find("Archived tasks"));
   host.find("Working").click();
   assert(!host.find("Archived tasks"));
+  assert(archive.find("Track latest reply"));
+  assert(archive.textContent.includes(ctx.thread.title));
+  host.find("Inbox").click();
+  assert(archive.find("Track latest reply"));
+});
+
+test("an empty Accepted list still leads to the archive without loading the source chat", t => {
+  const { api, host, show } = dock(t);
+  show("tasks");
+  assert(host.find("Track task"));
+  api.messages = () => { throw new Error("unexpected chat lookup"); };
+  host.find("Accepted").click();
+  assert(host.find("footer").find("Archived tasks"));
+  assert(!host.find("Track task"));
+  assert.match(host.textContent, /No tasks accepted/);
 });
 
 test("confirmation is cancelled when a follow-up starts and never revives when the run ends", t => {
@@ -2240,11 +2258,11 @@ test("an active agent observes memory in the background, sharing a scan across t
   show("tasks");
   t.mock.timers.tick(60000);
   await Promise.resolve();
-  assert.equal(dot(), true);
+  assert.equal(dot(), "new");
   assert.ok(host.find("Inbox"));
   show("memory");
   host.find("D:/Home").click();
-  assert.equal(dot(), true);
+  assert.equal(dot(), "new");
   host.find("Test incoming").click();
   assert.equal(dot(), false);
   panels.suspend();
@@ -2255,7 +2273,7 @@ test("an active agent observes memory in the background, sharing a scan across t
   data[0].entries[0].body = "new revision";
   t.mock.timers.tick(60000);
   await Promise.resolve();
-  assert.equal(dot(), true);
+  assert.equal(dot(), "updated");
   document.visibilityState = "hidden";
   t.mock.timers.tick(60000);
   assert.equal(reads, 3);
@@ -2294,9 +2312,9 @@ test("source menu, tab menu, localized Undo and @ preserve independent Pending s
   const e = rightClick();
   host.find("D:/Home").dispatchEvent(e);
   assert.equal(e.defaultPrevented, true);
-  assert.equal(action.label, "Mark all as read");
+  assert.equal(action.label, "Mark additions as read");
   assert.match(label, /read/);
-  assert.equal(panels.observe(ctx), true);
+  assert.equal(panels.observe(ctx), "new");
   assert.match(host.textContent, /Pending/);
   undo();
   host.find("D:/Home").click();
@@ -2304,14 +2322,14 @@ test("source menu, tab menu, localized Undo and @ preserve independent Pending s
   host.find("Test pending").click();
   assert.match(host.textContent, /Pending/);
   assert.match(host.textContent, /note.md#L5/);
-  assert.equal(panels.observe(ctx), true);
+  assert.equal(panels.observe(ctx), "new");
   host.find("Back to list").click();
   assert.equal(host.find("mta-p-dot"), undefined);
   host.find("Back to recent memories").click();
   await panels.memoryMenu(rightClick(), host);
   assert.equal(panels.observe(ctx), false);
   undo();
-  assert.equal(panels.observe(ctx), true);
+  assert.equal(panels.observe(ctx), "new");
   host.find("Reference in Friday checks").click();
   await Promise.resolve();
   assert.match(draft, /Test other/);
@@ -2322,7 +2340,7 @@ test("source menu, tab menu, localized Undo and @ preserve independent Pending s
   show("memory");
   assert.match(host.textContent, /待整合/);
   host.find("D:/Home").dispatchEvent(rightClick());
-  assert.equal(action.label, "全部标为已读");
+  assert.equal(action.label, "将新增标为已读");
   assert.equal(action.disabled, true);
 });
 
@@ -2659,6 +2677,91 @@ test("category batches isolate source, new vs updated, versions and later indivi
   assert.deepEqual(unread(false), ["Test next", "Test new-1"]);
 });
 
+test("task and memory highlights retarget from the current position and skip keyboard or reduced motion", async t => {
+  const { host, show, actions } = dock(t);
+  let reduced = false;
+  window.matchMedia = () => ({ matches: reduced });
+  for (const [kind, first, last] of [["tasks", "Inbox", "Accepted"], ["memory", "Just learned", "Updated"]]) {
+    show(kind);
+    await Promise.resolve();
+    const content = host.find("mta-p-content");
+    const moves = [];
+    host.find("mta-panel").animate = () => {};
+    content.querySelector = selector => {
+      assert.equal(selector, ".mta-p-indicator");
+      const indicator = content.find("mta-p-indicator");
+      const end = indicator.parentNode.title === last;
+      indicator.getBoundingClientRect = () => indicator.live || (end ? { left: 200, width: 80 } : { left: 20, width: 100 });
+      indicator.animate = frames => moves.push(frames[0].transform);
+      return indicator;
+    };
+    const choose = (name, detail = 1) => host.find(name).dispatchEvent(Object.assign(new Event("click"), { detail }));
+    choose(last);
+    content.find("mta-p-indicator").live = { left: 90, width: 95 };
+    choose(first);
+    assert.deepEqual(moves, ["translateX(-180px) scaleX(1.25)", "translateX(70px) scaleX(0.95)"]);
+    choose(last, 0);
+    reduced = true;
+    choose(first);
+    reduced = false;
+    assert.equal(moves.length, 2);
+    assert.equal(host.find(first)["aria-pressed"], "true");
+    assert.equal(content.querySelectorAll(".mta-p-indicator").length, 1);
+    assert.deepEqual(actions, []);
+  }
+});
+
+test("mixed memory sources filter notices, keep both kinds inside, and update the pin without a rescan", async t => {
+  const { api, ctx, panels, host, show } = dock(t);
+  const data = sources.slice(0, 3).map(({ name, path }) => ({ name, path, entries: [] }));
+  data[0].entries.push(entry("existing", 100));
+  data[1].entries.push(entry("app", 100));
+  let reads = 0, undo, action;
+  const changes = [];
+  api.changed = () => changes.push(panels.observe(ctx));
+  api.memories = async () => { reads++; return data; };
+  api.popup = async (_, trigger, agent, items) => { action = items[0]; };
+  api.undoNotice = (_, run) => { undo = run; };
+  const tag = source => host.find(source).find("mta-p-fresh")?.textContent;
+  const dot = item => host.find(item).find("mta-p-dot")?.getAttribute("data-change");
+  show("memory");
+  await Promise.resolve();
+  data[0].entries[0].body = data[1].entries[0].body = "edited";
+  data[0].entries.push(entry("new", 200));
+  data[2].entries.push(entry("lib", 300));
+  host.find("Refresh Memory").click();
+  await Promise.resolve();
+  const paths = data.map(s => s.path);
+  assert.equal(panels.observe(ctx), "new");
+  assert.equal(dot("Just learned"), "new");
+  assert.equal(dot("Updated"), "updated");
+  assert.equal(dot("Test new"), "new");
+  assert.deepEqual(paths.map(tag), ["New", undefined, "New"]);
+  host.find("Updated").click();
+  assert.deepEqual(paths.map(tag), ["Updated", "Updated", undefined]);
+  assert.equal(dot("D:/Home"), "updated");
+  assert.equal(dot("Test existing"), "updated");
+  host.find("D:/Home").click();
+  assert.equal(dot("Test new"), "new");
+  assert.equal(dot("Test existing"), "updated");
+  host.find("Back to recent memories").click();
+  host.find("D:/Home").dispatchEvent(new Event("contextmenu"));
+  assert.equal(action.label, "Mark updates as read");
+  action.run();
+  assert.deepEqual(paths.map(tag), [undefined, "Updated", undefined]);
+  host.find("Just learned").click();
+  assert.deepEqual(paths.map(tag), ["New", undefined, "New"]);
+  undo();
+  host.find("Just learned").dispatchEvent(new Event("contextmenu"));
+  action.run();
+  assert.equal(panels.observe(ctx), "updated");
+  assert.deepEqual(paths.map(tag), [undefined, undefined, undefined]);
+  undo();
+  assert.equal(panels.observe(ctx), "new");
+  assert.deepEqual(changes, ["new", "updated", "new"]);
+  assert.equal(reads, 2);
+});
+
 test("each recent tab stays at five, with independent dots and an inbox only for unread rows outside the preview", async t => {
   const { api, host, panels, show, ctx } = dock(t);
   const entries = Array.from({ length: 7 }, (_, i) => entry("old-" + i, 100 + i));
@@ -2790,7 +2893,7 @@ test("right-click or keyboard marks only the requested category, including hidde
   delete ctx.memoryAccount;
   panels.observe(ctx);
   await Promise.resolve();
-  assert.equal(panels.observe(ctx), true);
+  assert.equal(panels.observe(ctx), "updated");
 });
 
 test("a failed @ or a delayed reference to an earlier version leaves the current unread dot intact", async t => {

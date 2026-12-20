@@ -327,6 +327,9 @@
   border-radius: 50%;
   background: var(--success-foreground, var(--ring));
 }
+.mta-pin-unread[data-change="updated"] {
+  background: var(--info-foreground, var(--ring));
+}
 .mta-pin small {
   color: var(--muted-foreground);
   font-size: 0.6875rem;
@@ -378,6 +381,12 @@
   content: attr(data-compact);
   font-size: 0.5625rem;
   font-weight: 600;
+}
+/* T3 swaps the surface icon for its close button on hover or focus.
+   Move that slot together so the title and hit target never jump. */
+.group\/tab > button.group\/close { order: 1; }
+[data-right-panel-tab-list] .group\/tab:has(> button.group\/close) {
+  padding-inline: 0.5rem 0.375rem;
 }
 /* Keep the native max-content row at its natural width, including the add
    button. Filling the viewport would make the measurement depend on wrapping. */

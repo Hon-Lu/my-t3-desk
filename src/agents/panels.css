@@ -129,11 +129,6 @@
     scrollbar-width: thin;
     scrollbar-color: color-mix(in srgb, var(--p-fg) 18%, transparent) transparent;
   }
-  .mta-p-archive:not(:empty) {
-    flex: none;
-    padding: 3px 16px;
-    border-top: 1px solid var(--p-edge);
-  }
   footer {
     flex: none;
     justify-content: flex-end;
@@ -191,15 +186,26 @@
   .mta-p-empty { display: grid; padding: 36px 14px; justify-items: center; gap: 12px; color: var(--p-dim); text-align: center; font-size: 13px; }
   .mta-p-empty svg { width: 22px; height: 22px; opacity: .7; }
   .mta-p-tabs {
+    isolation: isolate;
     gap: 2px;
     padding: 2px;
     border-radius: var(--radius-lg, 8px);
     background: color-mix(in srgb, var(--p-input) 40%, transparent);
     margin-bottom: 4px;
   }
-  button.mta-p-tab { flex: 1; justify-content: center; min-height: 24px; gap: 5px; white-space: nowrap; }
-  button.mta-p-tab[aria-pressed="true"] { background: var(--background); color: var(--p-fg); box-shadow: 0 1px 2px #0001; }
-  .dark & button.mta-p-tab[aria-pressed="true"] { background: color-mix(in srgb, var(--p-input) 72%, transparent); }
+  button.mta-p-tab { position: relative; flex: 1; justify-content: center; min-height: 24px; gap: 5px; white-space: nowrap; }
+  button.mta-p-tab:enabled:hover, button.mta-p-tab[aria-pressed="true"] { background: none; color: var(--p-fg); }
+  .mta-p-indicator {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    border-radius: inherit;
+    background: var(--background);
+    box-shadow: 0 1px 2px #0001;
+    transform-origin: left center;
+  }
+  .dark & .mta-p-indicator { background: color-mix(in srgb, var(--p-input) 72%, transparent); }
   .mta-p-tab span, .mta-p-count { font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--p-dim); }
   .mta-p-tab span { font-size: 11px; }
   .mta-p-record {
@@ -283,6 +289,8 @@
     border-radius: 50%;
     background: var(--p-accent);
   }
+  .mta-p-dot[data-change="updated"] { background: var(--p-link); }
+  .mta-p-fresh:has([data-change="updated"]) { color: var(--p-link); }
   .mta-p-sources { margin-top: 12px; padding: 12px 0 6px; border-top: 1px solid var(--p-edge); font-size: 12px; }
   .mta-p-fresh { display: inline-flex; align-items: center; font-size: 11px; gap: 4px; color: var(--p-accent); }
   button.mta-p-source {
@@ -296,6 +304,7 @@
     font-size: 13px;
     font-weight: 400;
   }
+  footer > button.mta-p-source { padding-block: 4px; }
   .mta-p-source .mta-p-count { max-width: 45%; overflow-wrap: anywhere; line-height: 16px; }
   .mta-p-source > svg { width: 12px; height: 12px; color: var(--p-dim); }
   .mta-p-badge {
@@ -773,7 +782,7 @@
   @container (max-width: 335px) {
     .mta-p-content { padding: 8px 10px 16px; }
     .mta-p-agent { max-width: 30%; }
-    .mta-p-head, .mta-p-help, .mta-p-archive:not(:empty), footer { padding-inline: 10px; }
+    .mta-p-head, .mta-p-help, footer { padding-inline: 10px; }
     button.mta-p-tab { padding-inline: 3px; gap: 3px; }
     .mta-p-fresh { font-size: 0; gap: 0; }
   }
