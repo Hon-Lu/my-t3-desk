@@ -728,7 +728,9 @@ function createPanels(api) {
   // conversations share one in-flight read and a single in-memory result.
   function notifyReadChange() {
     if (!feed) return;
-    const unread = !!feed.index?.hasUnread();
+    // Reading the last addition can change the pin even while updates remain.
+    const unread = feed.index?.hasUnread(null, false) ? "new" :
+      feed.index?.hasUnread(null, true) ? "updated" : false;
     if (feed.unread !== unread) {
       feed.unread = unread;
       api.changed();
@@ -770,7 +772,7 @@ function createPanels(api) {
   function observe(ctx) {
     observeTasks(ctx);
     const id = memoryScope(ctx);
-    if (feed?.id === id) return !!feed?.unread;
+    if (feed?.id === id) return feed?.unread ?? false;
     feed?.stop();
     feed = null;
     if (!id) return false;
@@ -807,9 +809,11 @@ function createPanels(api) {
     const { t } = panelCopy(api.locale?.());
     const index = source.index;
     const available = index?.hasUnread(group, modified);
+    const label = !group || modified == null ? t("Mark all as read", "全部标为已读") :
+      modified ? t("Mark updates as read", "将更新标为已读") : t("Mark additions as read", "将新增标为已读");
     try {
       await api.popup(event, trigger, ctx.agent, [{
-        id: "read", label: t("Mark all as read", "全部标为已读"), disabled: !available,
+        id: "read", label, disabled: !available,
         run() {
           if (!available || source !== feed || source.id !== memoryScope(api.current())) return;
           const undo = index.markAllRead(group, modified);
@@ -843,9 +847,8 @@ function createPanels(api) {
     const head = node("header", "mta-p-row mta-p-head");
     const help = div("mta-p-help");
     const content = div("mta-p-content");
-    const archive = div("mta-p-archive");
     const footer = node("footer", "mta-p-row");
-    root.append(head, help, content, archive, footer);
+    root.append(head, help, content, footer);
     container.append(root);
 
     let loading = false, busy = false, error = "", instructions = null;
@@ -888,7 +891,7 @@ function createPanels(api) {
     // the selected task, unsaved task title, version target or search query.
     const foreground = () => !document.hidden && document.visibilityState !== "hidden" && document.hasFocus?.() !== false;
     function taskSnapshot() {
-      const reply = model.latest(ctx.thread.id);
+      const reply = category === "done" && !selected && !tracking ? null : model.latest(ctx.thread.id);
       return JSON.stringify([reply?.id, reply?.text?.length, api.taskHistory?.version(ctx),
         foreground(), [...taskUnread], trialTop != null && trial?.rows,
         model.tasks(ctx).map(task => [task.id, task.updatedAt, task.runId, model.bucket(task), model.phase(task)])]);
@@ -1072,8 +1075,8 @@ function createPanels(api) {
             "Requests come first, then replies. Follow up to keep working or use the checkmark to close a task. Only you can close it. Further work needs a new task. T3 handles permissions separately.",
             "收件箱优先显示需要你处理的事项，再显示已回复的任务。追问可继续工作，点击勾号可验收整项任务。只有你能结案，后续工作请新建任务。工具授权仍由 T3 处理。"),
           memory: t(
-            "Each tab shows the five latest changes for this provider. Open an entry or use @ to mark it as read. Right-click a category, a source or the Memory tab to mark all as read. Find older entries under Sources or in search.",
-            "每个分类显示当前模型服务商最近的五条变更。打开单条记忆或使用 @ 引用即可标为已读。右键点击分类、来源或记忆标签页可全部标为已读。可在来源中查看或搜索历史记忆。"),
+            "Each tab shows the five latest changes for this provider. Open an entry or use @ to mark it as read. Right-click a category or source to mark that type of change as read. Right-click Memory to mark everything as read. Find older entries under Sources or in search.",
+            "每个分类显示当前模型服务商最近的五条变更。打开单条记忆或使用 @ 引用即可标为已读。右键点击分类或来源可将该类变更标为已读，右键点击记忆标签页可全部标为已读。可在来源中查看或搜索历史记忆。"),
           instructions: t(
             "The agent’s home folder contains these instructions. T3 provides linked folder paths separately. Each provider decides which files it loads and manages its own memory.",
             "这些指引保存在智能体的主文件夹中。T3 另行提供关联文件夹的路径。各模型服务商会自行决定加载哪些文件，并独立管理记忆。"),
@@ -1103,7 +1106,6 @@ function createPanels(api) {
       openRows.clear();
       dismissTrack?.();
       header();
-      archive.replaceChildren();
       footer.replaceChildren();
       afterMeasure = null;
       replyObserver?.disconnect();
@@ -1251,18 +1253,30 @@ function createPanels(api) {
       return tag;
     }
 
+    function memoryDot(updated) {
+      const dot = span("mta-p-dot");
+      dot.setAttribute("data-change", updated ? "updated" : "new");
+      dot.setAttribute("aria-hidden", "true");
+      return dot;
+    }
+
+    function unreadLabel(updated) {
+      return updated ? t("Unread update", "未读更新") : t("New memory", "未读新增");
+    }
+
     function memoryRow(row) {
       const summary = inlineMarkdown(span("mta-p-summary"), row.title);
       const recent = !group && !find;
       const at = recent ? row.recentAt : row.at;
       const meta = span("mta-p-row mta-p-meta",
-        row.unread && span("mta-p-dot"), span("mta-p-clip", row.group.home ? t("Agent", "智能体") : row.group.name),
+        row.unread && memoryDot(row.modified), span("mta-p-clip", row.group.home ? t("Agent", "智能体") : row.group.name),
         at > 0 && span("mta-p-clip", "· " + relative(at, row.detected || at !== row.at)),
         !recent && row.unread && row.modified && t("· Updated", "· 已更新"), pendingBadge(row));
       const open = button(row.title, () => {
         mark(row);
         setSelected(row.id);
       }, "mta-p-item mta-p-grow", summary, meta);
+      if (row.unread) open.setAttribute("aria-description", unreadLabel(row.modified));
       if (row.pending) open.setAttribute("aria-label", row.title + t(", Pending", "，待整合"));
       return div("mta-p-row mta-p-record", open,
         tool(t("Reference in " + (ctx.thread.title || "this chat"), "在“" + (ctx.thread.title || "当前对话") + "”中引用"), "at", () => referenceMemory(row)));
@@ -1323,6 +1337,9 @@ function createPanels(api) {
       }));
     }
 
+    const motionAllowed = event => event?.detail !== 0 && !!root.animate &&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
     function filters(label) {
       const bar = div("mta-p-row mta-p-tabs");
       bar.setAttribute("role", "group");
@@ -1343,11 +1360,23 @@ function createPanels(api) {
     }
 
     function tab(label, active, fn, count, unread = false) {
-      const item = button(label, () => {
+      const item = button(label, event => {
+        if (active) return;
         const restore = document.activeElement === item;
+        // paint() replaces the strip. Start at the moving highlight's actual
+        // position, even on a rapid reversal or with unequal tab widths.
+        const from = motionAllowed(event) && content.querySelector(".mta-p-indicator")?.getBoundingClientRect();
         fn();
         if (restore) content.querySelector('.mta-p-tab[aria-pressed="true"]')?.focus({ preventScroll: true });
-      }, "mta-p-tab" + (count == null ? "" : " mta-p-task-tab"), label,
+        if (!from?.width) return;
+        const indicator = content.querySelector(".mta-p-indicator");
+        const to = indicator?.getBoundingClientRect();
+        if (to?.width) indicator.animate([
+          { transform: "translateX(" + (from.left - to.left) + "px) scaleX(" + (from.width / to.width) + ")" },
+          { transform: "none" },
+        ], { duration: 180, easing: "cubic-bezier(.4, 0, .2, 1)" });
+      }, "mta-p-tab" + (count == null ? "" : " mta-p-task-tab"),
+        active && node("i", "mta-p-indicator"), label,
         count != null && span("", count, unread && span("mta-p-dot")));
       item.tabIndex = active ? 0 : -1;
       if (count != null) item.setAttribute("aria-label", label + " (" + count + ")" +
@@ -1366,7 +1395,7 @@ function createPanels(api) {
     function memoryTab(label, updates) {
       const item = tab(label, modified === updates, () => { modified = updates; paint(0); });
       if (memory.hasUnread(null, updates)) {
-        item.append(span("mta-p-dot"));
+        item.append(memoryDot(updates));
         item.setAttribute("aria-label", label + t(" · Unread", " · 有未读记忆"));
       }
       bindReadMenu(item, { modified: updates });
@@ -1433,16 +1462,17 @@ function createPanels(api) {
           vacant++;
           if (!zeros) continue;
         }
-        const unread = rows.filter((row) => row.unread);
-        const tag = unread.some((row) => !row.modified) ? t("New", "新增") : t("Updated", "已更新");
+        const unread = rows.some(row => row.unread && row.modified === modified);
+        const tag = modified ? t("Updated", "已更新") : t("New", "新增");
         const size = rows.length + t(rows.length === 1 ? " item" : " items", " 条");
         const line = button(source.name, () => openGroup(source.path), "mta-p-source",
           badge(source), name(source.name),
-          unread.length > 0 && span("mta-p-fresh", span("mta-p-dot"), tag),
+          unread && span("mta-p-fresh", memoryDot(modified), tag),
           span("mta-p-count", error ? (rows.length ? size + t(" · Partial", " · 部分可用") : t("Unavailable", "不可用")) : size),
           icon("right"));
         line.title = source.path;
-        bindReadMenu(line, { group: source.path });
+        if (unread) line.setAttribute("aria-description", unreadLabel(modified));
+        bindReadMenu(line, { group: source.path, modified });
         out.append(line);
       }
       if (vacant) out.append(link(zeros ? t("Hide empty sources", "隐藏空来源")
@@ -1803,9 +1833,6 @@ function createPanels(api) {
       regions.set(key, body);
       return body;
     }
-
-    const motionAllowed = event => kind === "tasks" && event?.detail !== 0 && !!root.animate &&
-      !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
     function stopMotion() {
       for (const finish of moving.values()) finish();
@@ -2888,16 +2915,6 @@ function createPanels(api) {
           count > 0 && taskUnread.has(id)));
       }
       content.append(tabs);
-      if (category === "done") {
-        archive.append(button(t("Archived tasks", "已归档任务"), () => {
-          category = "archive";
-          historyError = null;
-          search = "";
-          archivePage = 0;
-          paint(0);
-        }, "mta-p-source", icon("clock"), name(t("Archived tasks", "已归档任务")),
-        span("mta-p-count", t("After 30 days", "验收满 30 天")), icon("right")));
-      }
       const items = tasks.filter(task => model.bucket(task) === category);
       if (!items.length) content.append(empty(category === "inbox" ? t("No replies or requests yet.", "暂无回复或待处理事项。") :
         category === "done" ? t("No tasks accepted in the last 30 days.", "最近 30 天没有已验收的任务。") : t("No work in progress.", "暂无工作中的任务。")));
@@ -2906,6 +2923,17 @@ function createPanels(api) {
         const section = items.filter(task => model.phase(task) === id).sort((a, b) => time(b) - time(a));
         if (section.length) content.append(div("mta-p-row mta-p-status " + "mta-p-" + id,
           icon(id === "ask" || id === "replied" ? "message" : id === "active" ? "clock" : "todo"), label), ...section.map(taskRow));
+      }
+      if (category === "done") {
+        footer.append(button(t("Archived tasks", "已归档任务"), () => {
+          category = "archive";
+          historyError = null;
+          search = "";
+          archivePage = 0;
+          paint(0);
+        }, "mta-p-source", icon("clock"), name(t("Archived tasks", "已归档任务")),
+        span("mta-p-count", t("After 30 days", "验收满 30 天")), icon("right")));
+        return;
       }
       const latest = model.latest(ctx.thread?.id);
       const fresh = latest && !model.alreadyLinked(ctx, latest);

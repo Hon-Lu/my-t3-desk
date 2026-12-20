@@ -17,7 +17,7 @@ function installedClient() {
   const hint = "Pass a T3 web build folder with npm run build -- <path>.";
   if (!process.env.LOCALAPPDATA) throw new Error(hint);
   const install = path.join(process.env.LOCALAPPDATA, "Programs", "t3code");
-  const desktop = ["T3 Code (Nightly).exe", "T3 Code.exe"]
+  const desktop = ["T3 Code (Beta).exe", "T3 Code.exe", "T3 Code (Nightly).exe"]
     .map((name) => path.join(install, name))
     .find((file) => fs.existsSync(file));
   if (!desktop) throw new Error(hint);

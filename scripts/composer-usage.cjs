@@ -13,7 +13,7 @@ function one(source, pattern, name) {
 function patchComposerUsage(js) {
   if (js.includes("myT3Usage")) throw new Error("ChatView is already patched.");
   const card = one(js,
-    /usage:[\w$]+\.usage\?\(0,[\w$]+\.jsx\)\(([\w$]+),\{\.\.\.[\w$]+\.usage,environmentId:[\w$]+\.environmentId\}\):null,context:[\w$]+\.context&&[\w$]+\.usage\.contextWindow\?\(0,[\w$]+\.jsx\)\(([\w$]+),\{usage:[\w$]+\.usage\.contextWindow\}/g,
+    /usage:[\w$]+\.usage\?\(0,[\w$]+\.jsx\)\(([\w$]+),\{\.\.\.[\w$]+\.usage,environmentId:[\w$]+\.environmentId(?:,cwd:[\w$]+\.gitCwd)?\}\):null,context:[\w$]+\.context&&[\w$]+\.usage\.contextWindow\?\(0,[\w$]+\.jsx\)\(([\w$]+),\{usage:[\w$]+\.usage\.contextWindow\}/g,
     "ThreadDetailsUsage and ThreadDetailsContext");
   const [, Usage, Context] = card;
   // ThreadActivityBanners' goal objective uses T3's own Popover, Trigger and Popup.
@@ -23,9 +23,17 @@ function patchComposerUsage(js) {
 
   // Each ChatView provides precisely the snapshot passed to its own details card.
   // Wrap the final output, outside the React Compiler's cached composer subtree.
-  const [, usage, key, env] = one(js,
-    /usage:(\{providerInstanceId:[\w$]+,model:[\w$]+,providers:[\w$]+,sources:[\w$]+\?\.usageLimitSources\?\?[\w$]+,contextWindow:[\w$]+\}),taskList:[\w$]+\}\),\(0,[\w$]+\.jsx\)\([\w$]+,\{threadKey:([\w$]+),environmentId:([\w$]+),/g,
+  const snapshot = one(js,
+    /usage:(\{providerInstanceId:[\w$]+,model:[\w$]+,(?:providers:[\w$]+,)?sources:[\w$]+\?\.usageLimitSources\?\?[\w$]+,contextWindow:[\w$]+\}),taskList:[\w$]+\}\),\(0,[\w$]+\.jsx\)\([\w$]+,\{threadKey:([\w$]+),environmentId:([\w$]+),/g,
     "thread usage snapshot");
+  const [, usage, key, env] = snapshot;
+  // Beta resolves the provider catalog from the details card's working directory.
+  // Earlier clients supply their catalog directly in the usage snapshot.
+  const scoped = card[0].includes(",cwd:");
+  if (scoped === usage.includes(",providers:")) throw new Error("Unsupported T3 usage catalog.");
+  const cwd = scoped && one(js.slice(js.lastIndexOf("(0,", snapshot.index), snapshot.index),
+    /[{,]gitCwd:([\w$]+),/g, "usage working directory")[1];
+  const readings = scoped ? "{cwd:" + cwd + "," + usage.slice(1) : usage;
   const root = one(js, /checkpointScopes:[\w$]+\?\.checkpointScopes,children:([\w$]+)\}\)\}function /g, "ChatView root");
   const controls = one(js,
     /"data-chat-provider-unavailable":\x60true\x60,.{1,450}?:\(0,([\w$]+)\.jsxs\)\(\1\.Fragment,\{children:\[(?=[\w$]+,\(0,\1\.jsxs\)\(\1\.Fragment,\{children:\[.{1,190}?"data-resting-block")/g,
@@ -56,7 +64,7 @@ function patchComposerUsage(js) {
     [start + branch.index, "const myT3Panel=!!" + props + ".composerHeading;if(" + props + ".renderComposerSummary)return " + props +
       ".renderComposerSummary(" + groups + "," + showUsed + ",!!" + branch[1] + "||" + branch[2] + ".length>0);"],
     [root.index + root[0].indexOf("children:") + 9,
-      "myT3Usage.wrap(" + root[1] + "," + env + "," + key + "," + usage + ")", root[1].length],
+      "myT3Usage.wrap(" + root[1] + "," + env + "," + key + "," + readings + ")", root[1].length],
     // A pinned details card and the popup can both be on screen.
     [one(js, /headingId:\x60thread-details-usage-heading\x60/g, "usage heading").index + 10, props + ".composerHeading??"],
     [one(js, /headingId:\x60thread-details-context-heading\x60/g, "context heading").index + 10, contextProps + ".composerHeading??"],

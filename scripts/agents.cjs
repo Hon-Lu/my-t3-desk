@@ -123,7 +123,7 @@ function patchMain(js, bundle, defaults = {}) {
 
   const sidebar = one(
     js,
-    /\{projects:([\w$]+),serverConfigs:([\w$]+),projectGroups:[^}]{1,230}?providerEntriesByEnvironment:[^}]{1,210}?\}=[\w$]+\(\),[\w$]+=[\w$]+\(\),([\w$]+)=[\w$]+\(\),\{isMobile:[\w$]+,setOpenMobile:([\w$]+)\}/g,
+    /\{(?:environments:[\w$]+,)?projects:([\w$]+),serverConfigs:([\w$]+),projectGroups:[^}]{1,230}?providerEntriesByEnvironment:[^}]{1,210}?\}=[\w$]+\([\w$]*\),[\w$]+=[\w$]+\(\),([\w$]+)=[\w$]+\(\),\{isMobile:[\w$]+,setOpenMobile:([\w$]+)\}/g,
     "Sidebar lookups"
   );
   const section = js.slice(sidebar.index, sidebar.index + 6400);

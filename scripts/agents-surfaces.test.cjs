@@ -157,27 +157,44 @@ test("a task update can wake the pin without any Inbox count or unread memory", 
   assert.equal(state.get().taskUnread, false);
 });
 
-test("the collapsed Tasks pin keeps the Inbox number ahead of its unread dot", () => {
+function pinFixture() {
   const props = { open: false, selectionScope: "env:chat", activeSurfaceId: null, surfaces: [] };
   const React = {
     createContext: () => ({}), useContext: () => props, useSyncExternalStore: (_, get) => get(),
     useLayoutEffect() {}, useRef: () => ({}), createElement: (tag, props, ...children) => ({ tag, props, children }),
   };
   const ctx = { environmentId: "env", agent: { id: "a" }, thread: { id: "chat" } };
-  let count = 0;
+  const values = { count: 0, signal: false };
   const surface = createSurfaces({ current: () => ctx, translate: s => s, locale: () => "en" }, { React },
-    { observe: () => false, count: () => count, taskUnread: () => true }, {});
-  const tab = () => {
+    { observe: () => values.signal, count: () => values.count, taskUnread: () => true }, {});
+  function tab(index = 0) {
     surface.sync(ctx);
-    return surface.Tabs({}).children[0].props.render;
-  };
+    return surface.Tabs({}).children[index].props.render;
+  }
+  return { props, values, tab };
+}
+
+test("the collapsed Tasks pin keeps the Inbox number ahead of its unread dot", () => {
+  const { props, values, tab } = pinFixture();
   assert.match(tab().props["aria-description"], /Unread/);
   props.open = true;
   assert.equal(tab().props["aria-description"], undefined);
   props.open = false;
-  count = 2;
+  values.count = 2;
   assert.equal(tab().props["aria-description"], "Tasks (2)");
   assert(!tab().children.some(n => n?.tag === "i"));
+});
+
+test("the compact Memory pin changes from new to updated without changing Tasks", () => {
+  const { values, tab } = pinFixture();
+  for (const signal of ["new", "updated", false]) {
+    values.signal = signal;
+    const tasks = tab(), memory = tab(1);
+    assert.equal(tasks.children.at(-1).props["data-change"], undefined);
+    assert.equal(memory.children.at(-1)?.props["data-change"], signal || undefined);
+    assert.equal(memory.props["aria-description"], signal === "new" ? "Memory · New memories" :
+      signal === "updated" ? "Memory · Unread updates" : undefined);
+  }
 });
 
 test("task counts and unread memory indicators update independently while another surface is active", () => {

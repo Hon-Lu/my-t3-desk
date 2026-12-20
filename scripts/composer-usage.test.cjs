@@ -97,6 +97,17 @@ test("wire native readings, popup sections and the per-thread scope without fixe
   assert.throws(() => patchComposerUsage(js), /already patched/);
 });
 
+test("Beta uses the details working directory to resolve the catalog for this thread", () => {
+  const beta = bundle.replace("environmentId:p.environmentId", "environmentId:p.environmentId,cwd:p.gitCwd")
+    .replace("Card,{usage:", "Card,{gitCwd:workspace,usage:")
+    .replace("providers:list,", "");
+  const patched = patchComposerUsage(beta);
+  new vm.Script(patched);
+  assert.ok(patched.includes("myT3Usage.wrap(children,env,thread,{cwd:workspace,providerInstanceId:pid,model:m,sources:"));
+  assert.throws(() => patchComposerUsage(beta.replace("gitCwd:workspace,", "")), /working directory/);
+  assert.throws(() => patchComposerUsage(beta.replace("sources:config", "providers:list,sources:config")), /catalog/);
+});
+
 test("reject ambiguous or incomplete builds before publishing", () => {
   for (const js of ["", bundle + bundle, bundle.replace("weeklyLimits:", "other:"),
     bundle.replace("thread-details-context-heading", "missing")]) {
