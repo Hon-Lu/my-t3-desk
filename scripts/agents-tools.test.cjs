@@ -65,7 +65,7 @@ function demo(t, provider = "codex") {
     const payload = { type, nodeId, ordinal, status, ...v };
     db.prepare("INSERT INTO " + prefix + "nodes VALUES (?,?,?,?)").run(thread, run.id, nodeId, parent);
     db.prepare("INSERT INTO " + prefix + "turn_items VALUES (?,?,?,?,NULL,?,?,?,?)")
-      .run(thread, run.id, nodeId, run.providerThreadId, ordinal, status, type, JSON.stringify(payload));
+      .run(thread, run.id, nodeId, v.providerThreadId ?? run.providerThreadId, ordinal, status, type, JSON.stringify(payload));
     return nodeId;
   }
   function call(output, input, ordinal = 1, parent = "root", name = "task_update") {
@@ -227,6 +227,134 @@ for (const state of ["review", "deliver"]) {
   });
 }
 
+test("one delivery on the same card links only the last explicit final answer after continuation", t => {
+  const d = demo(t);
+  const start = { title: "Build", state: "active" };
+  const first = d.update(start);
+  d.call(first, start);
+  d.service.reconcile();
+  const args = { id: first.id, revision: first.revision, state: "deliver" };
+  const out = d.update(args);
+  d.call(out, args, 3);
+  d.answer("Earlier reply", 2);
+  d.answer("Initial delivery", 4, { providerTurnId: "initial" });
+  assert.equal(d.service.reconcile(), true);
+  assert.deepEqual(d.cards()[0].versions, []);
+  d.answer("Latest delivery", 7, { providerTurnId: "continued" });
+  d.answer("Intermediate progress", 6, { phase: "commentary" });
+  d.answer("Later progress", 8, { phase: "commentary" });
+  d.answer("Child delivery", 9, {}, "child");
+  d.answer("Notification", 10, { delivery: "async" });
+  d.answer("Different provider", 11, { providerThreadId: "another" });
+  d.turn("one", "completed");
+  d.turn("another");
+  d.answer("Later turn");
+  d.turn("another", "completed");
+  for (let i = 0; i < 2; i++) {
+    const [task] = taskService(d.session).list({}).tasks;
+    assert.equal(task.state, "replied");
+    assert.equal(task.needsLink, undefined);
+    assert.equal(task.versions, 1);
+  }
+  const [card] = d.cards();
+  assert.equal(card.versions[0].id, "message-one-7");
+  assert.equal(card.versions[0].rev, revision("Latest delivery"));
+  assert.equal(card.runs.length, 1);
+  assert.equal(card.runs[0].version, 1);
+});
+
+test("multiple answers remain manual for a shared run, unclear phases or invalid final message", t => {
+  for (const reason of ["other task", "new request", "no phase", "mixed", "missing message", "notification", "linked"]) {
+    const d = demo(t, reason === "no phase" ? "claude" : "codex");
+    if (reason === "other task") {
+      const start = { title: "Also in this run", state: "active" };
+      d.call(d.update(start), start, 1);
+      d.service.reconcile();
+    }
+    const args = { title: "Delivery", state: "deliver" };
+    const out = d.update(args);
+    d.call(out, args, 2);
+    d.answer("First", 3);
+    if (reason === "new request") d.item(4, "user_message", { createdBy: "user", text: "Something else" });
+    d.answer("Last", reason === "new request" ? 5 : 4, reason === "mixed" ? { phase: null } : {});
+    const table = d.prefix + "messages";
+    if (reason === "missing message") d.db.exec("DELETE FROM " + table + " WHERE message_id='message-one-4'");
+    if (reason === "notification") d.db.exec("UPDATE " + table +
+      " SET payload_json=json_set(payload_json,'$.notification',1) WHERE message_id='message-one-4'");
+    if (reason === "linked") {
+      const other = { id: "other", state: "active", title: "Existing", threadId: "t", threadTitle: "Demo",
+        updatedAt: 100, versions: [{ id: "message-one-4", rev: revision("Last"), at: 50, acceptedAt: null }] };
+      put(path.join(d.root, "events", "other.json"), taskEvent("other", null, other));
+    }
+    d.turn("one", "completed");
+    d.service.reconcile();
+    d.service.maintain();
+    const [task] = d.service.list({ id: out.id }).tasks;
+    assert.equal(task.needsLink, true, reason);
+    assert.equal(task.versions, 0, reason);
+  }
+});
+
+test("discovery resolves a previously unlinked continuation once, without replacing its earlier delivery", t => {
+  const d = demo(t);
+  const first = { title: "Build", state: "deliver" };
+  d.call(d.update(first), first);
+  d.answer("Previously linked");
+  d.turn("one", "completed");
+  d.service.reconcile();
+  const [prior] = d.cards();
+  d.turn("continued");
+  const next = { id: prior.id, revision: prior.updatedAt, state: "deliver" };
+  const out = d.update(next);
+  d.call(out, next);
+  d.answer("First result");
+  d.answer("Final result", 3);
+  d.turn("continued", "completed");
+  // The prior release saved the receipt without identifying the final reply.
+  taskService({ ...d.session, verify: () => ({ manual: true }) }).reconcile();
+  assert.ok(d.cards()[0].manualLink);
+  d.service.maintain();
+  taskService(d.session).maintain();
+  const [after] = d.cards();
+  assert.equal(after.manualLink, undefined);
+  assert.deepEqual(after.versions[0], prior.versions[0]);
+  assert.deepEqual(after.versions.map(v => v.id), ["message-one-2", "message-continued-3"]);
+  assert.deepEqual(after.runs.map(r => r.version), [1, 2]);
+  assert.equal(d.service.list({}).tasks[0].state, "replied");
+});
+
+test("an older unresolved delivery cannot override later edits, closure, pending work or a manual link", t => {
+  for (const reason of ["changed", "accepted", "new work", "chosen", "ordinary"]) {
+    const d = demo(t);
+    const args = { title: "Delivery", state: "deliver" };
+    d.call(d.update(args), args);
+    d.answer("First");
+    if (reason !== "ordinary") d.answer("Second", 3);
+    d.turn("one", "completed");
+    taskService({ ...d.session, verify: () => ({ manual: true }) }).reconcile();
+    const [old] = d.cards();
+    if (reason === "new work") {
+      d.turn("next");
+      d.update({ id: old.id, revision: old.updatedAt, state: "active" });
+    } else if (reason !== "ordinary") {
+      const user = { ...old, updatedAt: old.updatedAt + 1 };
+      if (reason === "chosen" || reason === "accepted") {
+        user.versions = [{ id: "message-one-2", rev: revision("First"), at: old.updatedAt,
+          acceptedAt: reason === "accepted" ? user.updatedAt : null }];
+        delete user.manualLink;
+        if (reason === "accepted") {
+          user.state = "done";
+          user.closedAt = user.updatedAt;
+        }
+      }
+      put(path.join(d.root, "events", "user.json"), taskEvent("user", old, user));
+    }
+    const before = d.cards();
+    d.service.maintain();
+    assert.deepEqual(d.cards(), before, reason);
+  }
+});
+
 test("multiple deliveries, missing answers and async replies stay unlinked", t => {
   const d = demo(t);
   for (const [index, title] of ["one", "two"].entries()) {
@@ -358,7 +486,9 @@ test("the protocol exposes exactly three tools, cannot accept, schedule, pass pa
   const update = tools.find(tool => tool.name === "task_update");
   assert.deepEqual(update.inputSchema.properties.state.enum, ["active", "decision", "deliver"]);
   assert.doesNotMatch(instructions + update.description, /\breview\b/);
-  assert.match(instructions, /task_update.*deliver/);
+  assert.match(instructions, /task_update.*multi-step.*deliver.*prototypes.*reports.*code/);
+  assert.match(instructions, /Reuse matching open tasks via task_list/);
+  assert.match(update.description, /deliver.*prototype during discussion/);
   assert.match(update.description, /Skip routine chat/);
   validate("task_update", { state: "deliver", title: "Report" });
   for (const args of [{ state: "done" }, { state: "delete" }, { state: "active", title: "x".repeat(101) },

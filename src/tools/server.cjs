@@ -4,7 +4,7 @@ const { createSession, SERVER, reject } = require("./session.cjs");
 const { taskService } = require("./tasks.cjs");
 const { lookup } = require("./lookup.cjs");
 
-const instructions = "Work in chat. Use task_update for follow-ups, decisions and deliverables worth revisiting. Resume via task_list. Only users accept. Don't schedule unless asked. For prior decisions or memory requests use memory_lookup. Keep preferences with this agent and facts with their project. Use native memory only, verify changes, report pending or unavailable.";
+const instructions = "Use task_update for multi-step work, decisions and deliverables (prototypes, reports, code). Reuse matching open tasks via task_list. Skip routine chat. Only users accept. Don't schedule unless asked. For prior decisions or memory requests use memory_lookup. Keep preferences with this agent and facts with their project. Use native memory only, verify changes, report pending or unavailable.";
 
 const short = maxLength => ({ type: "string", minLength: 1, maxLength });
 const schema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
@@ -19,7 +19,7 @@ const tools = [
   },
   {
     name: "task_update",
-    description: "Skip routine chat, progress and subtasks. Create with title. Continue with id + revision from task_list. Use active for work to resume or waiting on a test, person or environment. Use decision with question for a choice needed now. Use deliver just before sharing a result worth revisiting. No secrets.",
+    description: "Skip routine chat, progress and subtasks. Create with title or reuse an open task with id + revision from task_list. Use active to start multi-step work or wait on a test, person or environment. Use decision with question for a choice needed now. Use deliver before sharing a reusable result, even a prototype during discussion. No secrets.",
     inputSchema: schema({ title: short(100), id: short(120), revision: { type: "integer", minimum: 1 },
       state: { type: "string", enum: ["active", "decision", "deliver"] }, note: short(360), question: short(360) }, ["state"]),
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
