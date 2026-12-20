@@ -4,7 +4,7 @@ const { createSession, SERVER, reject } = require("./session.cjs");
 const { taskService } = require("./tasks.cjs");
 const { lookup } = require("./lookup.cjs");
 
-const instructions = "Use task_update for multi-step work, decisions and deliverables (prototypes, reports, code). Reuse matching open tasks via task_list. Skip routine chat. Only users accept. Don't schedule unless asked. Before work or delegation, use memory_lookup per project unless checked ('agent' for shared preferences). Give subagents the path and key notes. Have them read and follow its CLAUDE.md and AGENTS.md.";
+const instructions = "Use task_update per user goal worth tracking. Reuse open tasks via task_list. No new tasks for chat, trivial edits or routine Git, PR or install steps. Only users accept. Don't schedule unless asked. Before work or delegation, use memory_lookup per project unless checked ('agent' for shared preferences). Give subagents the path and key notes. Have them read and follow its CLAUDE.md and AGENTS.md.";
 
 const short = maxLength => ({ type: "string", minLength: 1, maxLength });
 const schema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
@@ -19,7 +19,7 @@ const tools = [
   },
   {
     name: "task_update",
-    description: "Skip routine chat, progress and subtasks. Create with title or reuse an open task with id + revision from task_list. Use active to start multi-step work or wait on a test, person or environment. Use decision with question for a choice needed now. Use deliver before sharing a reusable result, even a prototype during discussion. No secrets.",
+    description: "Track standalone work (features, fixes, prototypes, reports), explicit tracking requests or lasting blockers. Check task_list. Reuse id + revision for the same open goal. Never reopen accepted tasks. Create with title. Use active to work or wait, decision + question for a blocking choice, deliver before sharing tracked results. No secrets.",
     inputSchema: schema({ title: short(100), id: short(120), revision: { type: "integer", minimum: 1 },
       state: { type: "string", enum: ["active", "decision", "deliver"] }, note: short(360), question: short(360) }, ["state"]),
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
