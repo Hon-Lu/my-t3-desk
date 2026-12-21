@@ -2,7 +2,7 @@
 
 A personal [T3 Code](https://github.com/pingdotgg/t3code) workspace for Claude and Codex.
 
-![My T3 Desk with two agents, a checkout fix, and project memories](preview.png)
+![My T3 Desk shows three rounds of work and two subagents on a free shipping task, with Agents on the left and Memory on the right.](preview.png)
 
 - **Agents** — Link several projects to one agent and open separate chats for different tasks.
 - **Tasks** — Check replies and requests in Inbox, follow live work in Working, and accept a task to close it. Additional work starts a new task.
