@@ -71,7 +71,7 @@ function errorText(cause) {
 function createData(native, getUI, changed, toast, { readMemories, memoryFolders }) {
   const { registry, files, present, drafts } = native;
   const env = () => getUI().environmentId;
-  const config = () => registry.get(present.serverConfigsAtom).get(env());
+  const config = (environmentId = env()) => registry.get(present.serverConfigsAtom).get(environmentId);
   const providers = () => registry.get(present.providersByEnvironmentAtom).get(env()) ?? [];
   const prefix = "my-t3:agents:v1:";
   function store(key, value) {
@@ -87,8 +87,8 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
       throw new Error("Unable to read saved agent settings.");
     }
   }
-  const agentsKey = () => "index:" + env();
-  const records = () => store(agentsKey()) ?? [];
+  const agentsKey = (environmentId = env()) => "index:" + environmentId;
+  const records = (environmentId) => store(agentsKey(environmentId)) ?? [];
   const saveRecords = (rows) => {
     // Retire the old per-agent flag on normal saves, without a startup migration.
     store(agentsKey(), rows.map(({ tools, ...record }) => record));
@@ -100,10 +100,10 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
     saveRecords(list.map((a) => (a.id === id ? { ...a, ...update } : a)));
   }
 
-  function projects(exclusions) {
+  function projects(exclusions, environmentId = env()) {
     return registry
       .get(native.projectAtoms.projectsAtom)
-      .filter((p) => p.environmentId === env() && p.archivedAt == null && p.workspaceRoot)
+      .filter((p) => p.environmentId === environmentId && p.archivedAt == null && p.workspaceRoot)
       .map((p) => ({
         id: p.id,
         environmentId: p.environmentId,
@@ -112,15 +112,17 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
         folders: memoryFolders(p.workspaceRoot, p.trackedFolders ?? [], exclusions?.get(p.id)),
       }));
   }
-  function agents() {
-    const saved = records();
+  // ChatView can render before the sidebar connects, or while it still
+  // points at the previous environment. Keep all reads in one snapshot.
+  function agents(environmentId = env()) {
+    const saved = records(environmentId);
     const exclusions = new Map(saved.map(a => [a.projectId, a.excludedFolders]));
-    const available = new Map(projects(exclusions).map((p) => [p.id, p]));
+    const available = new Map(projects(exclusions, environmentId).map((p) => [p.id, p]));
     return saved.map((a) => {
       const p = available.get(a.projectId);
       return p
         ? { ...a, path: p.path, environmentId: p.environmentId, folders: p.folders }
-        : { ...a, unavailable: true, folders: [], environmentId: env() };
+        : { ...a, unavailable: true, folders: [], environmentId };
     });
   }
   const agentById = (id) => agents().find((a) => a.id === id);

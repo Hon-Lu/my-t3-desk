@@ -7,6 +7,8 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const { DatabaseSync } = require("node:sqlite");
+const { createData } = require("../src/agents/data.cjs");
+const { memoryFolders } = require("../src/agents/memory.cjs");
 const { plan, reconcile, sync } = require("../src/tools/linked-skills.cjs");
 const { blockedNames, createProjectSkills, listedSkills, skillMessage } = require("../src/agents/skills.cjs");
 
@@ -173,6 +175,76 @@ function ui(t, driver = "codex") {
   const visible = () => bridge.catalog(rows, snapshot, project.root, "local");
   return { project, api, native, bridge, state, snapshot, send, rows, calls, visible };
 }
+
+// An existing thread can render both skill pickers before the sidebar's
+// layout effect. Use the production data layer here, without a connected UI.
+function coldCatalog(t) {
+  const { project, state, rows, snapshot, native } = ui(t);
+  const data = new Map();
+  for (const [name, value] of Object.entries({
+    window: {},
+    localStorage: { getItem: k => data.get(k) ?? null, setItem: (k, v) => data.set(k, v) },
+  })) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { value, configurable: true });
+    t.after(() => previous ? Object.defineProperty(globalThis, name, previous) : delete globalThis[name]);
+  }
+  const projects = [{ id: "agent", title: "Agent", environmentId: "local",
+    workspaceRoot: project.root, trackedFolders: project.folders }];
+  const settings = {};
+  native.projectAtoms = { projectsAtom: "projects" };
+  native.present.serverConfigsAtom = "config";
+  native.registry.get = name => name === "projects" ? projects : new Map([["local", { settings }]]);
+  let sidebar;
+  const api = createData(native, () => sidebar, () => {}, () => {}, { memoryFolders });
+  const skills = createProjectSkills(api, native);
+  const list = () => skills.catalog(rows, snapshot, project.root, "local");
+  const register = () => {
+    api.store("index:local", [{ projectId: "agent", path: project.root }]);
+    api.store("skill-links:local:agent", state);
+  };
+  return { list, rows, register, projects, settings, connect: id => { sidebar = { environmentId: id }; } };
+}
+
+test("open a populated native skill list before the Agents sidebar mounts", t => {
+  const { rows, list } = coldCatalog(t);
+  const warning = t.mock.method(console, "warn", () => {});
+  assert.strictEqual(list(), rows);
+  assert.equal(warning.mock.callCount(), 0);
+});
+
+test("restore linked skills on the first chat render and use that chat's environment", t => {
+  const { list, register, connect } = coldCatalog(t);
+  register();
+  assert.deepEqual(list().map(s => s.displayName), ["lint · North", "lint · South Lab"]);
+  connect("local");
+  assert.strictEqual(list(), list());
+});
+
+test("ignore a previous sidebar environment and retry when T3 projects arrive late", t => {
+  const { list, register, connect, settings, projects } = coldCatalog(t);
+  register();
+  connect("remote");
+  const project = projects.pop();
+  assert.ok(list().every(s => !s.link));
+  projects.push(project);
+  settings.disabledSkills = ["lint"];
+  assert.deepEqual(list(), []);
+});
+
+test("damaged link metadata leaves the native chat usable and can recover without a reload", t => {
+  const { list, rows, register } = coldCatalog(t);
+  const warning = t.mock.method(console, "warn", () => {});
+  register();
+  localStorage.setItem("my-t3:agents:v1:skill-links:local:agent", "{");
+  const ordinary = rows[0];
+  rows.push({ name: "desk-0123456789ab--check", path: "C:/skills/desk-0123456789ab--check/SKILL.md" });
+  assert.deepEqual(list(), rows.slice(0, 2));
+  assert.strictEqual(list()[0], ordinary);
+  assert.equal(warning.mock.callCount(), 1);
+  register();
+  assert.equal(list()[0].displayName, "lint · North");
+});
 
 test("Codex gets the selected path, the draft and rendered reply show the project, and the title is local", async t => {
   const { project, bridge, state, send, rows, calls, visible } = ui(t);

@@ -18,10 +18,15 @@ function blockedNames(settings, project, overrides) {
   return disabled;
 }
 
+function nativeSkills(rows) {
+  const list = rows.filter(s => !managed.test(s?.path));
+  return list.length === rows.length ? rows : list;
+}
+
 // Both catalogs can resolve a junction to its real path. Codex keeps the
 // frontmatter name, so T3's name-only deduplication must see distinct aliases.
 function listedSkills(rows, agent, state, provider, disabled) {
-  if (!state?.links?.length || !same(state.root, agent.path)) return rows.filter(s => !managed.test(s.path));
+  if (!state?.links?.length || !same(state.root, agent.path)) return nativeSkills(rows);
   const links = new Map(), names = new Map(), result = [];
   for (const link of state.links) {
     if (link.provider !== provider) continue;
@@ -93,7 +98,7 @@ function createProjectSkills(api, native) {
   const available = a => a && api.platform === "windows" && a.environmentId === api.environmentId &&
     a.environmentId === runtime?.environment && native.canOperate(a.environmentId) &&
     /^[a-z0-9_-]{1,128}$/i.test(a.projectId) && /^[A-Z]:[\\/][\p{L}\p{N}_. /\\()-]+$/iu.test(dir);
-  const config = a => api.serverConfig()?.settings;
+  const config = environmentId => api.serverConfig(environmentId)?.settings;
   const providers = () => native.registry.get(native.present.providersByEnvironmentAtom).get(api.environmentId) || [];
   const driver = p => p.driver === "claudeAgent" ? "claude" : p.driver;
   const failure = () => new Error(t("Skill links unavailable. Check your local Node installation and reopen settings.",
@@ -107,7 +112,7 @@ function createProjectSkills(api, native) {
     if (file.truncated || file.readOnly) throw failure();
     return JSON.parse(file.contents);
   }
-  let cache = new WeakMap();
+  let cache = new WeakMap(), warned = false;
   async function load(a) {
     if (!available(a)) throw failure();
     const state = await read(a, "skills-" + a.projectId + ".json");
@@ -171,14 +176,24 @@ function createProjectSkills(api, native) {
   // Decorate only this Agent's own home catalog, preserving native results
   // everywhere else. Keep array identity stable across ordinary keystrokes.
   function catalog(rows, snapshot, cwd, environmentId) {
-    if (!cwd || !runtime || environmentId !== runtime.environment || !rows.length || !rows[0]?.path) return rows;
+    if (!cwd || !environmentId || environmentId !== runtime?.environment || !snapshot || !rows?.[0]?.path) return rows;
     const hit = cache.get(rows);
     if (hit?.cwd === cwd && hit.snapshot === snapshot) return hit.rows;
-    const a = api.agents().find(v => v.environmentId === environmentId && same(v.path, cwd));
-    if (!a) return rows;
-    const list = listedSkills(rows, a, api.store(saved(a)), driver(snapshot), blockedNames(config(), a.projectId));
-    cache.set(rows, { snapshot, cwd, rows: list });
-    return list;
+    try {
+      const a = api.agents(environmentId).find(v => v.environmentId === environmentId && same(v.path, cwd));
+      if (!a) return rows;
+      if (a.unavailable) return nativeSkills(rows);
+      const disabled = blockedNames(config(environmentId), a.projectId);
+      const list = listedSkills(rows, a, api.store(saved(a)), driver(snapshot), disabled);
+      cache.set(rows, { snapshot, cwd, rows: list });
+      return list;
+    } catch (error) {
+      // This runs inside T3's render. Optional labels must never take down
+      // the chat. Don't cache a fallback or relax send-time validation.
+      if (!warned) console.warn("Unable to display linked project skills", error);
+      warned = true;
+      return nativeSkills(rows);
+    }
   }
 
   async function prepare(target) {
