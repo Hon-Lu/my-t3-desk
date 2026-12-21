@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const vm = require("node:vm");
 const { composerLimit, createComposerUsage } = require("../src/composer-usage.cjs");
+const { patchChatView } = require("./agents.cjs");
 const { patchComposerUsage } = require("./composer-usage.cjs");
 
 const five = { kind: "session", id: "primary", windowDurationMins: 300 };
@@ -69,7 +70,7 @@ test("keep the trigger in an empty draft and use the model picker's account", ()
   }
 });
 
-// Exercise the bridge with local names different from the installed nightly.
+// Exercise the bridge with local names different from the installed client.
 const bundle = [
   'function Limits(p){let ref=(0,R.useRef)(null),g=Object.entries({}).map(x=>({reading:read(x,t,used),weeklyLimits:[]}));',
   'if(!available&&quotas.length===0)return null;',
@@ -86,6 +87,51 @@ const bundle = [
   'sources:config?.usageLimitSources??empty,contextWindow:ctx},taskList:tasks}),(0,J.jsx)(Host,{threadKey:thread,environmentId:env,cwd})];',
   'return(0,J.jsx)(Parent,{checkpointScopes:data?.checkpointScopes,children:children})}function end(){}',
 ].join("");
+
+test("one ChatView renders native skill suggestions, selection, model limits and thread context together", () => {
+  const catalogs = [
+    'function menu(p,cwd,env){let x,s=p?.snapshot??null,a=s?skills(s,cwd):empty,b;',
+    'return {environmentId:env,gitCwd:cwd,instanceId:p.id,rows:a}}',
+    'function mentions(s,cwd,env){let m=store.skillMentionsAtom(env).value,r=s?skills(s,cwd,m):empty;return r}',
+  ].join("");
+  const js = patchChatView(bundle + catalogs, "main-fixture.js");
+  const [header, ...body] = js.split("\n");
+  assert.equal(header, 'import{myT3Agents as myT3SkillOwner}from"./main-fixture.js";');
+  const calls = [];
+  const snapshot = { driver: "codex" }, cwd = "C:/Home", env = "local";
+  const ctx = { usedTokens: 6664, usedPercentage: 83.3, maxTokens: 8000 };
+  let scope;
+  const jsx = (type, props) => ({ type, props });
+  const { menu, mentions, chat, controls } = vm.runInNewContext(body.join("\n") + "\n({menu,mentions,chat,controls})", {
+    myT3SkillOwner: { catalog(...args) { calls.push(args); return "project skills"; } },
+    store: { skillMentionsAtom: () => ({ value: [] }) }, skills: () => "native",
+    R: { createContext: () => ({}), useContext: () => scope, useId: () => "test", useRef: () => ({}),
+      createElement: (type, props, ...children) => ({ type, props, children }) },
+    J: { jsx, jsxs: jsx }, Trigger: "trigger", Root: "popover", Popup: "panel",
+    Card: "card", Host: "host", Parent: "parent", pid: "codex", m: "model", list: [snapshot],
+    config: null, empty: [], ctx, tasks: [], thread: "one", env, cwd, children: [], data: null,
+    disabled: false, picker: "picker", make: () => null, key: "key",
+  });
+  assert.equal(menu({ snapshot }, cwd, env).rows, "project skills");
+  assert.equal(mentions(snapshot, cwd, env), "project skills");
+  assert.deepEqual(calls, Array(2).fill(["native", snapshot, cwd, env]));
+
+  scope = chat().props.children.props.value;
+  const [indicator, picker] = controls({ selectedInstanceId: "codex", selectedModel: "model" }).props.children;
+  assert.equal(picker, "picker");
+  const { renderComposerSummary } = indicator.type(indicator.props).props;
+  for (const [window, label] of [[five, "5h"], [week, "7d"]]) {
+    const [button, popup] = renderComposerSummary([group([window, 24])], false, true).children;
+    assert.equal(button.props["aria-label"], "Context 83% used · " + label + " 24% left");
+    const [ring, quota] = button.children;
+    assert.equal(ring.children[1].props.strokeDasharray, "83 100");
+    assert.equal(quota.children.map(c => c.children?.join("") ?? c).join(""), label + " 24%");
+    assert.equal(popup.children[1].props.usage, ctx);
+    assert.equal(popup.children[2].props.model, "model");
+  }
+  assert.throws(() => patchChatView(bundle, "main.js"), /skill catalog/);
+  assert.throws(() => patchChatView(bundle + catalogs.replace("skillMentionsAtom", "missing"), "main.js"), /skill mentions/);
+});
 
 test("wire native readings, popup sections and the per-thread scope without fixed bundle aliases", () => {
   const js = patchComposerUsage(bundle);

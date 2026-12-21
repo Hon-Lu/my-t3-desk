@@ -1,5 +1,3 @@
-const fs = require("node:fs");
-const path = require("node:path");
 const { composerLimit, createComposerUsage } = require("../src/composer-usage.cjs");
 
 // The packaged client has no composer extension point. Match the shipped component
@@ -76,11 +74,4 @@ function patchComposerUsage(js) {
   return js + "\nconst myT3Usage=(" + createComposerUsage.toString() + ")(" + args.join(",") + ");\n";
 }
 
-function prepareComposerUsage(source) {
-  const files = fs.readdirSync(path.join(source, "assets")).filter((file) => /^ChatView-[\w-]+\.js$/.test(file));
-  if (files.length !== 1) throw new Error("Expected one T3 ChatView asset.");
-  const name = path.join("assets", files[0]);
-  return { name, js: patchComposerUsage(fs.readFileSync(path.join(source, name), "utf8")) };
-}
-
-module.exports = { patchComposerUsage, prepareComposerUsage };
+module.exports = { patchComposerUsage };

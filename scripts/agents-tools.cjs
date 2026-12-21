@@ -25,7 +25,7 @@ function prepareRuntime() {
   return {
     manifest: { command, entry, environment },
     install() {
-      for (const file of ["agents/memory", "agents/journal", "tools/session", "tools/lookup", "tools/task-store", "tools/tasks", "tools/server"]) {
+      for (const file of ["agents/memory", "agents/journal", "tools/session", "tools/linked-skills", "tools/lookup", "tools/task-store", "tools/tasks", "tools/server"]) {
         const from = path.join(__dirname, "..", "src", file + ".cjs");
         const to = path.join(base, "runtime", file + ".cjs");
         fs.mkdirSync(path.dirname(to), { recursive: true });
@@ -64,11 +64,14 @@ function bindTools(js, one) {
   const hook = one(js, new RegExp("function " + use +
     "\\(([\\w$]+),[\\w$]+,[\\w$]+\\)\\{[^;]{1,230};return [^;]{1,115}?async ([\\w$]+)=>[\\w$]+\\(\\2\\.environmentId\\)\\?([\\w$]+)\\(\\2\\):", "g"), "turn permission guard");
   const [original, command, target, run] = hook;
+  const [, exit, cause] = one(js.slice(hook.index + original.length, hook.index + original.length + 145),
+    /^([\w$]+)\(([\w$]+)\(new [\w$]+\(\{requiredScope:/g, "turn failure");
   // The minifier can name the callback parameter after the outer command.
   const wrapped = original.slice(0, -(run.length + target.length + 3))
     .replace("async " + target + "=>", "async myT3Request=>")
     .replace("(" + target + ".environmentId)", "(myT3Request.environmentId)") +
-    run + "(" + command + ".label===" + threads + ".startTurn.label?await myT3Agents.prepareTurn(myT3Request):myT3Request):";
+    "(" + command + ".label===" + threads + ".startTurn.label?myT3Agents.prepareTurn(myT3Request).then(" +
+    run + ",error=>" + exit + "(" + cause + "(error))):" + run + "(myT3Request)):";
   return { js: js.replace(original, () => wrapped), server, threads };
 }
 module.exports = { prepareRuntime, patchLaunch, bindTools };
