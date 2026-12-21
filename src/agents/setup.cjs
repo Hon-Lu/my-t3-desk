@@ -380,13 +380,21 @@ function setupTemplate(edit, projects, t = setupLanguage("en"), railIcon) {
         </select>
         <div class="mta-bar">
           <label for="mta-search">${t("Linked projects", "关联项目")} <small id="mta-count"></small></label>
-          ${button("other", icon("folderPlus") + t("Other folders", "其他文件夹"))}
+          <span><button type="button" data-mta-action="skills" hidden aria-controls="mta-skills" aria-expanded="false">${t("Skills", "技能")}</button>
+            ${button("other", icon("folderPlus") + t("Other folders", "其他文件夹"))}</span>
         </div>
         <div id="mta-manual" class="mta-path" hidden>
           <input id="mta-path" spellcheck="false" autocomplete="off" placeholder="${t("Enter a folder path", "输入文件夹路径")}" aria-label="${t("Other folder path", "其他文件夹路径")}">
           ${button("browse", icon("folder"), t("Browse for a folder", "浏览文件夹"))}${button("add", t("Add", "添加"))}
         </div>
-        <div class="mta-picker">
+        <div id="mta-skills" hidden>
+          <div class="mta-picker">
+            <div class="mta-skill-row"><strong>${t("Share with this agent", "与此智能体共享")}</strong><span>Claude</span><span>Codex</span></div>
+            <div id="mta-sources"></div>
+          </div>
+          <small>${t("Only select trusted projects. Saving runs a local Node helper to link their skills. All chats using this home can see them. Type $ to choose a skill.", "请仅选择可信项目。保存时会运行本地 Node 程序来链接技能。此主文件夹下的所有对话均可使用。输入 $ 选择技能。")}</small>
+        </div>
+        <div class="mta-picker" id="mta-projects">
           <div class="mta-search-row">${icon("search")}<input id="mta-search" type="search" placeholder="${t("Search local T3 projects", "搜索本地 T3 项目")}" autocomplete="off"></div>
           <div role="group" id="mta-options" aria-label="${t("Available projects", "可选项目")}"></div>
         </div>
@@ -489,6 +497,11 @@ function createSetup(api) {
     notesButton.setAttribute("aria-controls", "mta-notes-box");
     action("other").setAttribute("aria-controls", "mta-manual");
     action("other").setAttribute("aria-expanded", "false");
+    const share = api.skills?.available(agent);
+    const shared = new Set();
+    let state = null, skillsVisited = false;
+    const sourceKey = (item, driver) => driver + ":" + pathKey(item.path);
+    action("skills").hidden = !share;
     const drafts = new Map();
     let face = agent?.avatar ?? api.agents().length % portraits.length;
     if (!Number.isInteger(face) || !pictures[face]) face = 0;
@@ -500,8 +513,8 @@ function createSetup(api) {
       automatic = new Map((source?.folders ?? []).filter(f => f.discovered).map(f => [pathKey(f.path), f]));
       folders = folders.filter(f => !automatic.has(pathKey(f.path)));
       get("folder-hint").textContent = automatic.size
-        ? t("Uncheck an Auto project to hide it from Memory and agent lookups. T3 still provides file access.",
-            "T3 发现新项目后会自动加入。取消勾选自动项目仅影响记忆面板和智能体的记忆查询，不改变文件访问权限。")
+        ? t("Unchecking Auto also removes shared skills and memory access here. T3 still provides file access.",
+            "取消勾选自动项目也会移除共享技能和记忆查询。T3 仍提供文件访问权限。")
         : folderHint;
     }
     let edited = false;
@@ -533,7 +546,29 @@ function createSetup(api) {
       if (readError) return readError;
       return validation({ ...d, project, existing, platform: api.platform }, api.agents(), api.projects(), t);
     }
+    function drawSkills() {
+      if (!share) return;
+      const current = selected();
+      const count = current.filter(f => shared.has(sourceKey(f, "claude")) || shared.has(sourceKey(f, "codex"))).length;
+      action("skills").textContent = get("skills").hidden
+        ? t("Skills", "技能") + (count ? " · " + count : "") : t("Back to projects", "返回项目");
+      const list = get("sources");
+      const scroll = list.scrollTop;
+      list.innerHTML = current.map((item, i) => {
+        const mark = projectMark(item.name, item.path);
+        const label = current.some(v => v !== item && v.name === item.name) ? item.path : item.name;
+        const choices = ["claude", "codex"].map(driver => {
+          const on = shared.has(sourceKey(item, driver));
+          const title = (driver === "claude" ? "Claude" : "Codex") + " · " + label;
+          return `<button type="button" role="checkbox" aria-checked="${on}" aria-label="${esc(title)}"
+            data-mta-action="${driver}share-${i}"><span class="mta-check">${on ? icon("check") : ""}</span></button>`;
+        }).join("");
+        return `<div class="mta-skill-row"><span title="${esc(item.path)}">${mark}<span class="mta-choice">${esc(label)}</span></span>${choices}</div>`;
+      }).join("") || `<small>${t("Link a project first.", "请先关联项目。")}</small>`;
+      list.scrollTop = scroll;
+    }
     function drawProjects(focus = 0) {
+      drawSkills();
       const list = get("options");
       const query = get("search").value.trim().toLowerCase();
       const home = pathKey(data().path);
@@ -607,7 +642,10 @@ function createSetup(api) {
       drawFolders(d);
       const message = get("message");
       message.classList.toggle("mta-error", !!problem || !!(error && d.name && !saving && !pending && !browsing && !waiting));
-      const hint = agent ? t("The default provider applies to new chats only.", "默认提供商仅用于新对话。")
+      action("skills").disabled = !available || !get("manual").hidden;
+      const hint = !get("skills").hidden
+        ? t("Save to refresh links. Skills run from the chat folder.", "保存以刷新链接。技能在对话文件夹运行。")
+        : agent ? t("The default provider applies to new chats only.", "默认提供商仅用于新对话。")
         : existing ? t("Opens a blank chat.", "创建后将打开空白对话。")
         : t("Missing folders will be created automatically.", "不存在的文件夹将自动创建。");
       message.textContent = problem || (d.name || pending || saving ? error : "") || hint;
@@ -649,6 +687,11 @@ function createSetup(api) {
       preview();
       if (project) {
         try {
+          if (share) {
+            state = await api.skills.load(agent);
+            for (const source of state?.sources ?? []) shared.add(sourceKey(source, source.provider));
+            drawSkills();
+          }
           const file = await api.read(project);
           if (!modal.isConnected || ticket !== request) return;
           if (file !== null && typeof file !== "string") throw new Error(t("Unable to read AGENTS.md.", "无法读取 AGENTS.md。"));
@@ -699,7 +742,23 @@ function createSetup(api) {
       preview();
       try {
         const { notes: _notes, ...input } = d;
+        const sources = selected().flatMap(item => ["claude", "codex"]
+          .filter(provider => shared.has(sourceKey(item, provider)))
+          .map(provider => ({ provider, path: item.path })));
+        const resync = share && (sources.length !== (state?.sources.length ?? 0) ||
+          (skillsVisited && (sources.length || state?.sources.length)));
         await api.save({ ...input, instructions: file });
+        if (resync) {
+          try {
+            const count = await api.skills.apply({ ...agent, excludedFolders: d.excludedFolders }, sources, state?.revision);
+            api.skillNotice(count);
+          } catch (error) {
+            // A project update has already committed. Require a new snapshot
+            // before retrying instead of replaying an older folder list.
+            readError = t("Agent saved. Reopen settings to retry Skills.", "智能体已保存。请重新打开设置以重试技能同步。");
+            throw new Error(readError + " " + error.message);
+          }
+        }
         modal.close();
       } finally {
         modal.inert = false;
@@ -741,6 +800,27 @@ function createSetup(api) {
         case "codex":
           provider = key;
           break;
+        case "skills": {
+          const open = get("skills").hidden;
+          skillsVisited = true;
+          get("skills").hidden = !open;
+          get("projects").hidden = open;
+          action("other").hidden = open;
+          action("skills").setAttribute("aria-expanded", String(open));
+          drawSkills();
+          break;
+        }
+        case "claudeshare":
+        case "codexshare": {
+          const item = selected()[Number(index)];
+          if (!item || !share || pending || readError) return;
+          const entry = sourceKey(item, actionName.slice(0, -5));
+          if (!shared.delete(entry)) shared.add(entry);
+          edited = true;
+          drawSkills();
+          action(key)?.focus({ preventScroll: true });
+          break;
+        }
         case "notes":
           get("notes-box").hidden = !get("notes-box").hidden;
           if (!get("notes-box").hidden) notes.focus();

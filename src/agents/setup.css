@@ -193,6 +193,23 @@ dialog.mta-setup {
   .mta-bar #mta-count { display: inline-block; border-radius: 5px; margin-left: 3px; padding: 0 5px; background: var(--accent); }
   .mta-picker { padding: 0; overflow: hidden; }
   .mta-search-row { height: 34px; color: var(--muted-ink); padding: 0 12px; border-bottom: 1px solid var(--edge); }
+  #mta-skills > small { display: block; margin-top: 6px; line-height: 1.45; }
+  #mta-sources { max-height: 150px; overflow: auto; }
+  #mta-sources > small { display: block; padding: 10px; }
+  .mta-skill-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 60px 60px;
+    padding-inline: 11px 5px;
+    align-items: center;
+    min-height: 34px;
+    font-size: 13px;
+  }
+  .mta-skill-row > span:first-child { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .mta-skill-row button { height: 32px; }
+  .mta-skill-row button:focus-visible { outline-offset: -3px; }
+  .mta-picker > .mta-skill-row { color: var(--muted-ink); font-size: 12px; border-bottom: 1px solid var(--edge); }
+  .mta-picker > .mta-skill-row span { text-align: center; }
+  #mta-sources .mta-skill-row:hover { background: var(--accent); }
   #mta-options { height: 153px; padding: 4px; overflow: auto; }
   #mta-options > small { display: block; padding: 9px; }
   #mta-options button {

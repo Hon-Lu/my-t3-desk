@@ -5,6 +5,38 @@ const { patchNavigation } = require("./agents-navigation.cjs");
 const { bindSidebar } = require("./agents-sidebar.cjs");
 const { patchStore, patchTabs } = require("./agents-surfaces.cjs");
 
+// Resolve the existing, permission-checked terminal commands without
+// publishing a command runner or a privileged handler on the window.
+function skillTerminal(js) {
+  const [, factory] = one(js,
+    /function ([\w$]+)\(\w+\)\{[^}]{0,60}environmentId:.{1,1600}?environment-data:terminal:open/g, "skill terminal");
+  const [, api] = one(js, new RegExp("var ([\\w$]+)=" + factory + "\\(\\w+\\),\\w+=Object.freeze\\(\\[\\]\\)", "g"), "terminal instance");
+  return patchStore(js) + "\nexport {" + api + " as myT3SkillTerminal};\n";
+}
+
+function patchSkillCatalog(js, main) {
+  const snapshot = one(js,
+    /,([\w$]+)=([\w$]+)\?\.snapshot\?\?null,([\w$]+)=\1\?([\w$]+\(\1,([\w$]+)\)):[\w$]+,[\w$]+;.{1,360}?\{environmentId:([\w$]+),gitCwd:\5,instanceId:/g, "skill catalog");
+  const mentions = one(js,
+    /\.skillMentionsAtom\(([\w$]+)\).{1,115}?,\w+=([\w$]+)\?([\w$]+\(\2,([\w$]+),[\w$]+\)):/g, "skill mentions");
+  js = js.replace(mentions[0], () => mentions[0].replace(mentions[3], () =>
+    "myT3SkillOwner.catalog(" + [mentions[3], mentions[2], mentions[4], mentions[1]].join(",") + ")"));
+  const selected = snapshot[4];
+  return 'import{myT3Agents as myT3SkillOwner}from"./' + main + '";\n' +
+    js.replace(snapshot[0], () => snapshot[0].replace(selected, () =>
+      "myT3SkillOwner.catalog(" + [selected, snapshot[1], snapshot[5], snapshot[6]].join(",") + ")"));
+}
+
+function patchSkillMessage(js) {
+  const [component, text, props] = one(js,
+    /text:([\w$]+),cwd:([\w$]+)\.markdownCwd,threadRef:\w+,skills:\2\.skills,className:\x60text-message-foreground user-message-markdown\x60/g,
+    "user skill message");
+  const display = require("../src/agents/skills.cjs").skillMessage;
+  return js.replace(component, () =>
+    component.replace("text:" + text, "text:myT3SkillMessage(" + text + "," + props + ".skills)")) +
+    "\nconst myT3SkillMessage=" + display.toString() + ";\n";
+}
+
 // T3 has no sidebar extension API. Bind the existing React and Effect stores at
 // build time, using the same actions as its sidebar, File menu and composer.
 // Never expose the store, command runner or project contents on window.
@@ -150,6 +182,7 @@ function patchMain(js, bundle, defaults = {}) {
     navigation: "myT3Navigation",
     sidebar: rail.code,
     pins: "myT3Pins",
+    skillTerminal: "myT3SkillTerminal",
     registry,
     query,
     command,
@@ -170,7 +203,7 @@ function patchMain(js, bundle, defaults = {}) {
     .map(([k, v]) => k + ":" + v)
     .join(",");
   return (
-    'import{myT3Pins}from"' + storeFile + '";\n' +
+    'import{myT3Pins,myT3SkillTerminal}from"' + storeFile + '";\n' +
     js.slice(0, at) +
     binding +
     js.slice(at) +
@@ -201,7 +234,7 @@ function patchDraft(js) {
 function prepareAgents(source, runtime) {
   const dir = path.join(__dirname, "..", "src", "agents");
   const read = (name) => fs.readFileSync(path.join(dir, name), "utf8");
-  const modules = ["locale", "data", "sidebar", "setup", "memory", "journal", "workflow", "bridge", "activity", "trial", "replies", "panels", "surfaces", "app"].map(
+  const modules = ["locale", "data", "sidebar", "skills", "setup", "memory", "journal", "workflow", "bridge", "activity", "trial", "replies", "panels", "surfaces", "app"].map(
     (name) =>
       "const " +
       name +
@@ -212,7 +245,7 @@ function prepareAgents(source, runtime) {
   const bundle =
     "native=>{\n" +
     modules.join("\n") +
-    "\nreturn app.install(native,{...locale,...data,...sidebar,...setup,...memory,...journal,...workflow,...bridge,...activity,...trial,...replies,...panels,...surfaces})}";
+    "\nreturn app.install(native,{...locale,...data,...sidebar,...skills,...setup,...memory,...journal,...workflow,...bridge,...activity,...trial,...replies,...panels,...surfaces})}";
   const assets = fs.readdirSync(path.join(source, "assets"));
   // Use the same driver fallback as getDefaultProviderInstanceModel while
   // an enabled provider is still loading its model catalog.
@@ -230,7 +263,9 @@ function prepareAgents(source, runtime) {
     ["main", (...args) => imports + patchMain(...args)],
     ["ownerWindow", (js) => patchLaunch(js, one)],
     ["sourceControlAppAccessToast", patchDraft],
-    ["PierreEntryIcon", patchStore],
+    ["PierreEntryIcon", skillTerminal],
+    ["ChatView", (js) => patchSkillCatalog(js, assets.find(f => /^main-[\w-]+\.js$/.test(f)))],
+    ["ReadOnlyThreadTimeline", patchSkillMessage],
     ["RightPanelTabs", patchTabs],
   ].map(([prefix, patch]) => {
     const files = assets.filter((f) => new RegExp("^" + prefix + "-[\\w-]+\\.js$").test(f));

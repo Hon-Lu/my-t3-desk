@@ -11,6 +11,14 @@ A personal [T3 Code](https://github.com/pingdotgg/t3code) workspace for Claude a
 
 In **Agent settings → Linked projects**, repositories that T3 discovers under the home folder appear as **Auto**. New discoveries are included by default. Uncheck one and save to exclude that path from this agent’s Memory panel and memory lookups. This leaves T3’s workspace and file access unchanged.
 
+## Use a linked project's skills
+
+1. Open **Agent settings → Linked projects → Skills** on a saved local Windows agent. Select only trusted projects for Claude, Codex or both. Sharing starts off.
+2. Choose **Save changes**. A one-shot Node helper creates Windows junctions for each skill folder in the agent home and refreshes T3's catalog. It reads `.claude/skills` for Claude and `.codex/skills` and `.agents/skills` for Codex. In a Git checkout, generated paths go in the local Git exclude file.
+3. Type `$` in a home chat and select **skill · project**. Claude supports one shared command per message. Starting a new chat with a shared skill uses the selection for the title. Normal messages retain T3's title behavior.
+
+The chat keeps its working directory. All chats and other tools using this home can see the linked skills, and skill descriptions can take up context. Changes to existing files are shared directly. Reopen **Skills** and save to refresh after adding, renaming or deleting skill folders. Clear a checkbox or unlink the project and save to remove Desk's links. Original files, existing conversation history (including any paths in native references) and independently installed skills stay in place.
+
 ## Windows setup
 
 1. Open T3 Code Desktop once and install [Node.js](https://nodejs.org/) 22.13 or later.

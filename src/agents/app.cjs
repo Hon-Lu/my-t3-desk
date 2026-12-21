@@ -108,6 +108,9 @@ function install(native, modules) {
   );
   Object.assign(api, { locale, translate: t });
   const bridge = modules.createBridge(api, native, modules);
+  api.skills = modules.createProjectSkills(api, native);
+  api.skillNotice = count => native.toastManager.add({ type: "success",
+    title: cn() ? "已同步项目技能 · " + count : "Project skills synced · " + count });
   const save = api.save;
   api.save = async input => {
     const previous = input.id && api.agents().find(a => a.id === input.id);
@@ -252,10 +255,14 @@ function install(native, modules) {
         const detail = t(
           "The agent will leave this sidebar. Its T3 project, chats and files will stay in place."
         );
-        const ok = await native.readLocalApi().dialogs.confirm(question + "\n" + detail, {
+        const links = api.skills.available(a) ? (cn()
+          ? "\n共享技能链接也将移除。原始技能文件会保留。"
+          : "\nAny shared skill links will be removed. Original skill files will stay.") : "";
+        const ok = await native.readLocalApi().dialogs.confirm(question + "\n" + detail + links, {
           variant: "destructive",
         });
         if (ok && a.environmentId === api.environmentId) {
+          await api.skills.remove(a);
           await bridge.disable(a);
           api.remove(a.id);
         }
@@ -530,6 +537,7 @@ function install(native, modules) {
     schedule();
   }
   const { Scope, Tabs, Body } = surfaces;
-  return { connect, Scope, Tabs, Body, prepareTurn: bridge.prepareTurn };
+  return { connect, Scope, Tabs, Body, catalog: api.skills.catalog,
+    prepareTurn: async target => bridge.prepareTurn(await api.skills.prepare(target)) };
 }
 module.exports = { install, groupedChatKeys, chatMenuItems };
