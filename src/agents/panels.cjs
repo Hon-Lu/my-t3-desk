@@ -863,7 +863,7 @@ function createPanels(api) {
       return { info, selected, category, tracking, group, search, find, modified, folds, delivery, trialTop,
         unreadOnly, zeros, archivePage, scroll, top: content.scrollTop };
     }
-    let observer, replyObserver, landing, afterMeasure, keepVisible;
+    let observer, replyObserver, landing, afterMeasure, keepVisible, tabIndicator;
     // A delayed history load can move the requested row. Yield immediately
     // if the reader starts scrolling, typing, or interacting with another row.
     const cancelLanding = () => { landing = null; afterMeasure = null; keepVisible = null; };
@@ -1133,6 +1133,7 @@ function createPanels(api) {
           api.changed();
         }
       }
+      if (tabIndicator && !content.contains(tabIndicator)) tabIndicator = null;
       content.scrollTop = top;
       if (landing) positionReply();
     }
@@ -1363,20 +1364,20 @@ function createPanels(api) {
       const item = button(label, event => {
         if (active) return;
         const restore = document.activeElement === item;
-        // paint() replaces the strip. Start at the moving highlight's actual
-        // position, even on a rapid reversal or with unequal tab widths.
-        const from = motionAllowed(event) && content.querySelector(".mta-p-indicator")?.getBoundingClientRect();
+        // A new selection starts from the live position, even on a rapid reversal.
+        // Other paints reuse the animated node while rebuilding the surrounding tabs.
+        const from = motionAllowed(event) && tabIndicator?.getBoundingClientRect();
+        tabIndicator = null;
         fn();
         if (restore) content.querySelector('.mta-p-tab[aria-pressed="true"]')?.focus({ preventScroll: true });
         if (!from?.width) return;
-        const indicator = content.querySelector(".mta-p-indicator");
-        const to = indicator?.getBoundingClientRect();
-        if (to?.width) indicator.animate([
+        const to = tabIndicator?.getBoundingClientRect();
+        if (to?.width) tabIndicator.animate([
           { transform: "translateX(" + (from.left - to.left) + "px) scaleX(" + (from.width / to.width) + ")" },
           { transform: "none" },
         ], { duration: 180, easing: "cubic-bezier(.4, 0, .2, 1)" });
       }, "mta-p-tab" + (count == null ? "" : " mta-p-task-tab"),
-        active && node("i", "mta-p-indicator"), label,
+        active && (tabIndicator ??= node("i", "mta-p-indicator")), label,
         count != null && span("", count, unread && span("mta-p-dot")));
       item.tabIndex = active ? 0 : -1;
       if (count != null) item.setAttribute("aria-label", label + " (" + count + ")" +

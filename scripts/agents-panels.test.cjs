@@ -2677,6 +2677,33 @@ test("category batches isolate source, new vs updated, versions and later indivi
   assert.deepEqual(unread(false), ["Test next", "Test new-1"]);
 });
 
+test("visible task subscriptions and incoming cards refresh the list without interrupting the tab slide", t => {
+  const activity = { version: 0, sync() {}, read() {} };
+  const { host, show, actions, ctx, model } = dock(t, activity);
+  window.matchMedia = () => ({ matches: false });
+  const moves = [];
+  const element = host.constructor.prototype;
+  element.getBoundingClientRect = function () {
+    return { left: this.parentNode.title === "Working" ? 100 : 0, width: 100 };
+  };
+  element.animate = function () { moves.push(this); };
+  show("tasks");
+  host.find("Working").dispatchEvent(Object.assign(new Event("click"), { detail: 1 }));
+  const active = () => host.find("Working").find("mta-p-indicator");
+  assert.equal(moves.length, 1);
+  assert.ok(moves[0] === active());
+  // Newly visible cards change the set of watched chats on the next frame.
+  activity.version++;
+  show("tasks");
+  assert.ok(moves[0] === active(), "the subscription refresh detached the animated highlight");
+  model.change(ctx, input, "create");
+  show("tasks");
+  assert.ok(host.find(input.title));
+  assert.ok(moves[0] === active(), "the new task detached the animated highlight");
+  assert.equal(moves.length, 1);
+  assert.deepEqual(actions, []);
+});
+
 test("task and memory highlights retarget from the current position and skip keyboard or reduced motion", async t => {
   const { host, show, actions } = dock(t);
   let reduced = false;
@@ -2686,15 +2713,12 @@ test("task and memory highlights retarget from the current position and skip key
     await Promise.resolve();
     const content = host.find("mta-p-content");
     const moves = [];
-    host.find("mta-panel").animate = () => {};
-    content.querySelector = selector => {
-      assert.equal(selector, ".mta-p-indicator");
-      const indicator = content.find("mta-p-indicator");
-      const end = indicator.parentNode.title === last;
-      indicator.getBoundingClientRect = () => indicator.live || (end ? { left: 200, width: 80 } : { left: 20, width: 100 });
-      indicator.animate = frames => moves.push(frames[0].transform);
-      return indicator;
+    const element = host.constructor.prototype;
+    element.getBoundingClientRect = function () {
+      const end = this.parentNode.title === last;
+      return this.live || (end ? { left: 200, width: 80 } : { left: 20, width: 100 });
     };
+    element.animate = frames => moves.push(frames[0].transform);
     const choose = (name, detail = 1) => host.find(name).dispatchEvent(Object.assign(new Event("click"), { detail }));
     choose(last);
     content.find("mta-p-indicator").live = { left: 90, width: 95 };
