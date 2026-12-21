@@ -2,6 +2,9 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const {
   createSetup,
+  projectRow,
+  skillSources,
+  skillKey,
   homePathError,
   suggestHome,
   bindSetupActions,
@@ -155,6 +158,60 @@ test("setup dialog localizes controls, previews and accessible names without tra
   assert.doesNotMatch(create, /默认模型/);
   assert.match(create, /New agent &lt;test&gt; · D:\/Code\/Project notes/);
   assert.doesNotMatch(create, /Agent name|What it’s for|Available projects|New chat|Linked projects|Show paths|Draft/);
+});
+
+test("linked projects and provider choices share a single list only when supported", () => {
+  for (const locale of ["en", "zh"]) {
+    const t = setupLanguage(locale);
+    const html = setupTemplate(true, [], t, undefined, true);
+    assert.doesNotMatch(html, /data-mta-action="skills"|id="mta-sources"/);
+    assert.match(html, /id="mta-search"[\s\S]*mta-skill-head[\s\S]*Claude[\s\S]*Codex[\s\S]*id="mta-options"/);
+    assert.ok(html.includes(t("Share skills", "共享技能")));
+    assert.doesNotMatch(setupTemplate(true, [], t), /mta-skill-head|mta-skill-hint/);
+    const folder = { name: "A & B", path: "C:/Test/One" };
+    const base = { t, linked: true, focus: true, auto: true, duplicate: true };
+    const shared = new Set([skillKey(folder, "claude")]);
+    const row = projectRow(folder, 7, { ...base, shared });
+    assert.match(row, /pick-7[\s\S]*mta-auto[\s\S]*claudeshare-7"\s+aria-checked="true"[\s\S]*codexshare-7"\s+aria-checked="false"/);
+    assert.ok(row.includes("A &amp; B · C:/Test/One"));
+    assert.equal(row.match(/tabindex="0"/g).length, 1);
+    assert.equal(projectRow(folder, 7, { ...base, shared, disabled: true }).match(/ disabled>/g).length, 3);
+    assert.doesNotMatch(projectRow(folder, 7, { ...base, shared, linked: false }), /share-7/);
+    assert.doesNotMatch(projectRow(folder, 7, base), /mta-skill-row|share-7/);
+  }
+});
+
+test("skill selection survives filtering and changing rows without crossing paths or providers", () => {
+  const a = { name: "same", path: "C:/First" }, b = { name: "same", path: "C:/Other" };
+  const shared = new Set([skillKey({ path: "c:\\FIRST\\" }, "claude"), skillKey(b, "codex")]);
+  assert.deepEqual(skillSources([b, a], shared), [
+    { provider: "codex", path: b.path }, { provider: "claude", path: a.path },
+  ]);
+  assert.deepEqual(skillSources([a], shared), [{ provider: "claude", path: a.path }]);
+  assert.deepEqual(skillSources([], shared), []);
+  shared.delete(skillKey(a, "claude"));
+  shared.add(skillKey(a, "codex"));
+  assert.deepEqual(skillSources([a], shared), [{ provider: "codex", path: a.path }]);
+});
+
+test("arrow keys stay in a skill column, skip unlinked rows and return to the project", () => {
+  let focused;
+  const group = { id: "mta-options", querySelectorAll: () => rows.flat() };
+  const rows = [true, false, true].map((linked, i) => {
+    const row = { querySelectorAll: () => rows[i] };
+    return (linked ? ["pick", "claudeshare", "codexshare"] : ["pick"]).map(name => ({
+      dataset: { mtaAction: name + "-" + i },
+      closest: selector => selector === ".mta-skill-row" ? row : group,
+      focus() { focused = this; },
+    }));
+  });
+  focused = rows[0][0];
+  for (const [key, expected] of [["ArrowRight", "claudeshare-0"], ["ArrowDown", "claudeshare-2"],
+    ["ArrowRight", "codexshare-2"], ["Home", "codexshare-0"], ["ArrowRight", "pick-0"], ["ArrowDown", "pick-1"]]) {
+    moveChoiceFocus({ target: focused, key, preventDefault() {} });
+    assert.equal(focused.dataset.mtaAction, expected);
+    assert.deepEqual(rows.flat().filter(b => !b.tabIndex), [focused]);
+  }
 });
 
 test("project marks follow T3's project name, numbers and single-glyph scripts across surfaces", () => {

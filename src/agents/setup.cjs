@@ -262,6 +262,7 @@ const paths = {
   down: "m6 9 6 6 6-6",
   more: "M5 12h.1M12 12h.1M19 12h.1",
   left: "M15 5l-7 7 7 7",
+  right: "M4 12h16m-6-6 6 6-6 6",
 };
 function icon(name) {
   return `<svg aria-hidden="true" class="mta-icon mta-${name}" viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -341,7 +342,40 @@ function sidebarPreview(api, t, { name, avatar: face, provider, count }, agent, 
   </div></div>`;
 }
 
-function setupTemplate(edit, projects, t = setupLanguage("en"), railIcon) {
+const skillProviders = ["claude", "codex"];
+const skillKey = (item, provider) => provider + ":" + pathKey(item.path);
+
+// The visible list can be filtered, reordered or refreshed while settings are
+// open. Persist only current links, by path, never a row index or display name.
+function skillSources(folders, shared) {
+  return folders.flatMap(item => skillProviders
+    .filter(provider => shared.has(skillKey(item, provider)))
+    .map(provider => ({ provider, path: item.path })));
+}
+
+function projectRow(item, index, { linked, auto, duplicate, shared, disabled, focus, t }) {
+  const label = duplicate ? item.name + " · " + item.path : item.name;
+  const location = duplicate && folderName(item.path) === item.name
+    ? trimPath(item.path).slice(0, -item.name.length) : item.path;
+  const detail = duplicate ? `<span class="mta-location">${esc(location)}</span>` : "";
+  const badge = auto ? `<small class="mta-auto">${t("Auto", "自动")}</small>` : "";
+  const check = `<span class="mta-check">${icon("check")}</span>`;
+  const project = projectMark(item.name, item.path) + `<span class="mta-choice">${esc(item.name)}</span>` + detail + badge;
+  const pick = `<button type="button" data-mta-action="pick-${index}" role="checkbox" aria-checked="${linked}"
+    title="${esc(item.path)}" tabindex="${focus ? 0 : -1}"${shared && disabled ? " disabled" : ""}>${shared ? check + project : project + check}</button>`;
+  if (!shared) return pick;
+  const columns = skillProviders.map(provider => {
+    if (!linked) return '<span class="mta-unlinked" aria-hidden="true">–</span>';
+    const model = provider === "claude" ? "Claude" : "Codex";
+    const title = t(`Share skills with ${model} · ${label}`, `与 ${model} 共享技能 · ${label}`);
+    return `<button type="button" role="checkbox" data-mta-action="${provider}share-${index}"
+      aria-checked="${shared.has(skillKey(item, provider))}" aria-label="${esc(title)}"
+      title="${esc(title)}" tabindex="-1"${disabled ? " disabled" : ""}>${check}</button>`;
+  });
+  return `<div class="mta-skill-row">${pick}${columns.join("")}</div>`;
+}
+
+function setupTemplate(edit, projects, t = setupLanguage("en"), railIcon, share = false) {
   const providerNames = { default: t("T3 default", "T3 默认"), claude: "Claude", codex: "Codex" };
   const providerIcon = (key) => key === "default" ? "" : railIcon?.(key).outerHTML ?? icon(key);
   const rich = globalThis.CSS?.supports?.("appearance", "base-select");
@@ -380,24 +414,22 @@ function setupTemplate(edit, projects, t = setupLanguage("en"), railIcon) {
         </select>
         <div class="mta-bar">
           <label for="mta-search">${t("Linked projects", "关联项目")} <small id="mta-count"></small></label>
-          <span><button type="button" data-mta-action="skills" hidden aria-controls="mta-skills" aria-expanded="false">${t("Skills", "技能")}</button>
-            ${button("other", icon("folderPlus") + t("Other folders", "其他文件夹"))}</span>
+          ${button("other", icon("folderPlus") + t("Other folders", "其他文件夹"))}
         </div>
         <div id="mta-manual" class="mta-path" hidden>
           <input id="mta-path" spellcheck="false" autocomplete="off" placeholder="${t("Enter a folder path", "输入文件夹路径")}" aria-label="${t("Other folder path", "其他文件夹路径")}">
           ${button("browse", icon("folder"), t("Browse for a folder", "浏览文件夹"))}${button("add", t("Add", "添加"))}
         </div>
-        <div id="mta-skills" hidden>
-          <div class="mta-picker">
-            <div class="mta-skill-row"><strong>${t("Share with this agent", "与此智能体共享")}</strong><span>Claude</span><span>Codex</span></div>
-            <div id="mta-sources"></div>
-          </div>
-          <small>${t("Only select trusted projects. Saving runs a local Node helper to link their skills. All chats using this home can see them. Type $ to choose a skill.", "请仅选择可信项目。保存时会运行本地 Node 程序来链接技能。此主文件夹下的所有对话均可使用。输入 $ 选择技能。")}</small>
-        </div>
         <div class="mta-picker" id="mta-projects">
           <div class="mta-search-row">${icon("search")}<input id="mta-search" type="search" placeholder="${t("Search local T3 projects", "搜索本地 T3 项目")}" autocomplete="off"></div>
+          ${share ? `<div class="mta-skill-row mta-skill-head">
+            <span><span>${t("Link project", "关联项目")}</span><span>${t("Share skills", "共享技能")} ${icon("right")}</span></span>
+            ${skillProviders.map(k => `<span>${providerIcon(k)}${providerNames[k]}</span>`).join("")}
+          </div>` : ""}
           <div role="group" id="mta-options" aria-label="${t("Available projects", "可选项目")}"></div>
         </div>
+        ${share ? `<small id="mta-skill-hint">${t("Share only from trusted projects. Saving syncs skills locally with Node. Type $ in any chat using this home.",
+          "请仅共享可信项目的技能。保存时由本地 Node 同步，使用此主文件夹的对话都可以输入 $ 选择技能。")}</small>` : ""}
         <div class="mta-bar"><span id="mta-provider-label">${t("Default provider", "默认提供商")}</span></div>
         <div class="mta-switch" id="mta-model" role="group" aria-labelledby="mta-provider-label">
           ${providers.map((k) => button(k, providerIcon(k) + providerNames[k])).join("")}
@@ -451,16 +483,26 @@ function moveChoiceFocus(event) {
     : target.closest(".mta-switch, .mta-faces, #mta-options");
   if (!group) return;
   const vertical = group.id === "mta-options";
-  const forward = key === (vertical ? "ArrowDown" : "ArrowRight");
-  const back = key === (vertical ? "ArrowUp" : "ArrowLeft");
+  const sideways = vertical && !search && (key === "ArrowRight" || key === "ArrowLeft");
+  const forward = key === (vertical && !sideways ? "ArrowDown" : "ArrowRight");
+  const back = key === (vertical && !sideways ? "ArrowUp" : "ArrowLeft");
   if (!forward && !back && (search || !["Home", "End"].includes(key))) return;
-  const buttons = [...group.querySelectorAll("button:enabled")];
+  const all = [...group.querySelectorAll("button:enabled")];
+  let buttons = all;
+  if (sideways) {
+    const row = target.closest(".mta-skill-row");
+    if (!row) return;
+    buttons = [...row.querySelectorAll("button:enabled")];
+  } else if (vertical) {
+    const column = button => button.dataset?.mtaAction?.split("-")[0] ?? "pick";
+    buttons = all.filter(button => column(button) === column(target));
+  }
   if (!buttons.length) return;
   const index = buttons.indexOf(target);
   const next = key === "Home" || (search && forward) ? 0 : key === "End" || search ? buttons.length - 1
     : (index + (forward ? 1 : -1) + buttons.length) % buttons.length;
   event.preventDefault();
-  buttons.forEach((button, i) => { button.tabIndex = i === next ? 0 : -1; });
+  all.forEach(button => { button.tabIndex = button === buttons[next] ? 0 : -1; });
   buttons[next].focus();
 }
 
@@ -487,7 +529,8 @@ function createSetup(api) {
     modal.className = "mta-setup";
     modal.lang = locale === "zh" ? "zh-CN" : "en";
     modal.setAttribute("aria-labelledby", "mta-setup-title");
-    modal.innerHTML = setupTemplate(!!agent, projects, t, api.railIcon);
+    const share = api.skills?.available(agent);
+    modal.innerHTML = setupTemplate(!!agent, projects, t, api.railIcon, share);
     const get = (id) => modal.querySelector("#mta-" + id);
     const action = (key) => modal.querySelector(`[data-mta-action="${key}"]`);
     const name = get("name"), path = get("home"), purpose = get("purpose"), notes = get("notes");
@@ -497,11 +540,8 @@ function createSetup(api) {
     notesButton.setAttribute("aria-controls", "mta-notes-box");
     action("other").setAttribute("aria-controls", "mta-manual");
     action("other").setAttribute("aria-expanded", "false");
-    const share = api.skills?.available(agent);
-    const shared = new Set();
-    let state = null, skillsVisited = false;
-    const sourceKey = (item, driver) => driver + ":" + pathKey(item.path);
-    action("skills").hidden = !share;
+    const shared = share ? new Set() : null;
+    let state = null;
     const drafts = new Map();
     let face = agent?.avatar ?? api.agents().length % portraits.length;
     if (!Number.isInteger(face) || !pictures[face]) face = 0;
@@ -546,47 +586,22 @@ function createSetup(api) {
       if (readError) return readError;
       return validation({ ...d, project, existing, platform: api.platform }, api.agents(), api.projects(), t);
     }
-    function drawSkills() {
-      if (!share) return;
-      const current = selected();
-      const count = current.filter(f => shared.has(sourceKey(f, "claude")) || shared.has(sourceKey(f, "codex"))).length;
-      action("skills").textContent = get("skills").hidden
-        ? t("Skills", "技能") + (count ? " · " + count : "") : t("Back to projects", "返回项目");
-      const list = get("sources");
-      const scroll = list.scrollTop;
-      list.innerHTML = current.map((item, i) => {
-        const mark = projectMark(item.name, item.path);
-        const label = current.some(v => v !== item && v.name === item.name) ? item.path : item.name;
-        const choices = ["claude", "codex"].map(driver => {
-          const on = shared.has(sourceKey(item, driver));
-          const title = (driver === "claude" ? "Claude" : "Codex") + " · " + label;
-          return `<button type="button" role="checkbox" aria-checked="${on}" aria-label="${esc(title)}"
-            data-mta-action="${driver}share-${i}"><span class="mta-check">${on ? icon("check") : ""}</span></button>`;
-        }).join("");
-        return `<div class="mta-skill-row"><span title="${esc(item.path)}">${mark}<span class="mta-choice">${esc(label)}</span></span>${choices}</div>`;
-      }).join("") || `<small>${t("Link a project first.", "请先关联项目。")}</small>`;
-      list.scrollTop = scroll;
-    }
     function drawProjects(focus = 0) {
-      drawSkills();
       const list = get("options");
       const query = get("search").value.trim().toLowerCase();
       const home = pathKey(data().path);
-      const added = new Set(selected().map((f) => pathKey(f.path)));
+      const added = new Set(selected().map(f => pathKey(f.path)));
       const scroll = list.scrollTop;
-      options = mergeFolders([...automatic.values()], projects, folders).filter((item) => pathKey(item.path) !== home &&
-        (item.name + " " + item.path).toLowerCase().includes(query));
+      // Put saved links first without moving the row under the pointer on a click.
+      options = mergeFolders([...automatic.values()], share ? originals : [], projects, folders)
+        .filter(item => pathKey(item.path) !== home && (item.name + " " + item.path).toLowerCase().includes(query));
       const names = new Set(), duplicates = new Set();
       for (const { name } of options) (names.has(name) ? duplicates : names).add(name);
-      list.innerHTML = options.map(({ path, name }, i) => {
-        const on = added.has(pathKey(path));
-        const auto = automatic.has(pathKey(path)) ? `<small class="mta-auto">${t("Auto", "自动")}</small>` : "";
-        const detail = duplicates.has(name) ? `<span class="mta-location">${esc(path)}</span>` : "";
-        return `<button type="button" data-mta-action="pick-${i}" role="checkbox" aria-checked="${on}" title="${esc(path)}"
-          tabindex="${i === Math.min(focus, options.length - 1) ? 0 : -1}">
-          ${projectMark(name, path)}<span class="mta-choice">${esc(name)}</span>${detail}${auto}<span class="mta-check">${on ? icon("check") : ""}</span>
-        </button>`;
-      }).join("") || `<small>${t("No matching projects.", "没有匹配的项目。")}</small>`;
+      list.innerHTML = options.map((item, i) => projectRow(item, i, {
+        linked: added.has(pathKey(item.path)), auto: automatic.has(pathKey(item.path)),
+        duplicate: duplicates.has(item.name), shared, disabled: pending || !!readError,
+        focus: i === Math.min(focus, options.length - 1), t,
+      })).join("") || `<small>${t("No matching projects.", "没有匹配的项目。")}</small>`;
       list.scrollTop = scroll;
     }
     function drawFolders(d) {
@@ -613,7 +628,8 @@ function createSetup(api) {
       const waiting = existing && !project;
       const disabled = pending || !!readError || waiting;
       const available = !disabled && !saving;
-      const linked = selected().length;
+      const links = selected();
+      const linked = links.length;
       const count = linked + Number(agent ? agent.existing === true : !!project);
       get("preview").innerHTML = sidebarPreview(api, t, { ...d, count }, agent, chats);
       get("count").textContent = String(linked);
@@ -642,9 +658,9 @@ function createSetup(api) {
       drawFolders(d);
       const message = get("message");
       message.classList.toggle("mta-error", !!problem || !!(error && d.name && !saving && !pending && !browsing && !waiting));
-      action("skills").disabled = !available || !get("manual").hidden;
-      const hint = !get("skills").hidden
-        ? t("Save to refresh links. Skills run from the chat folder.", "保存以刷新链接。技能在对话文件夹运行。")
+      const sharedCount = driver => links.filter(item => shared.has(skillKey(item, driver))).length;
+      const hint = share && (agent.provider ?? "default") === provider
+        ? t("Projects sharing skills", "共享技能的项目") + " · Claude " + sharedCount("claude") + " · Codex " + sharedCount("codex")
         : agent ? t("The default provider applies to new chats only.", "默认提供商仅用于新对话。")
         : existing ? t("Opens a blank chat.", "创建后将打开空白对话。")
         : t("Missing folders will be created automatically.", "不存在的文件夹将自动创建。");
@@ -689,8 +705,8 @@ function createSetup(api) {
         try {
           if (share) {
             state = await api.skills.load(agent);
-            for (const source of state?.sources ?? []) shared.add(sourceKey(source, source.provider));
-            drawSkills();
+            if (!modal.isConnected || ticket !== request) return;
+            for (const source of state?.sources ?? []) shared.add(skillKey(source, source.provider));
           }
           const file = await api.read(project);
           if (!modal.isConnected || ticket !== request) return;
@@ -702,6 +718,7 @@ function createSetup(api) {
         }
       }
       pending = false;
+      if (share) drawProjects();
       const parsed = readSections(original);
       purpose.value = draft?.purpose ?? parsed.purpose?.value ?? (original == null && agent ? agent.purpose : null) ?? fallback?.purpose ?? "";
       notes.value = draft?.notes ?? parsed.notes?.value ?? fallback?.notes ?? "";
@@ -720,7 +737,12 @@ function createSetup(api) {
       get("path").value = "";
       get("manual").hidden = true;
       action("other").setAttribute("aria-expanded", "false");
+      if (share) get("search").value = "";
       drawProjects();
+      if (share) {
+        const index = options.findIndex(item => pathKey(item.path) === pathKey(value));
+        action("pick-" + index)?.scrollIntoView({ block: "nearest" });
+      }
       // Keep keyboard shortcuts inside the dialog after hiding the path field.
       action("other").focus({ preventScroll: true });
     }
@@ -742,13 +764,10 @@ function createSetup(api) {
       preview();
       try {
         const { notes: _notes, ...input } = d;
-        const sources = selected().flatMap(item => ["claude", "codex"]
-          .filter(provider => shared.has(sourceKey(item, provider)))
-          .map(provider => ({ provider, path: item.path })));
-        const resync = share && (sources.length !== (state?.sources.length ?? 0) ||
-          (skillsVisited && (sources.length || state?.sources.length)));
+        const sources = share ? skillSources(selected(), shared) : [];
         await api.save({ ...input, instructions: file });
-        if (resync) {
+        // Save also refreshes new or removed skills in trusted source folders.
+        if (sources.length || state?.sources.length) {
           try {
             const count = await api.skills.apply({ ...agent, excludedFolders: d.excludedFolders }, sources, state?.revision);
             api.skillNotice(count);
@@ -800,25 +819,14 @@ function createSetup(api) {
         case "codex":
           provider = key;
           break;
-        case "skills": {
-          const open = get("skills").hidden;
-          skillsVisited = true;
-          get("skills").hidden = !open;
-          get("projects").hidden = open;
-          action("other").hidden = open;
-          action("skills").setAttribute("aria-expanded", String(open));
-          drawSkills();
-          break;
-        }
         case "claudeshare":
         case "codexshare": {
-          const item = selected()[Number(index)];
-          if (!item || !share || pending || readError) return;
-          const entry = sourceKey(item, actionName.slice(0, -5));
+          const item = options[Number(index)];
+          if (!item || !share || pending || readError || !selected().some(f => pathKey(f.path) === pathKey(item.path))) return;
+          const entry = skillKey(item, actionName === "claudeshare" ? "claude" : "codex");
           if (!shared.delete(entry)) shared.add(entry);
           edited = true;
-          drawSkills();
-          action(key)?.focus({ preventScroll: true });
+          action(key).setAttribute("aria-checked", String(shared.has(entry)));
           break;
         }
         case "notes":
@@ -852,9 +860,12 @@ function createSetup(api) {
           break;
         case "pick":
         case "remove": {
+          if (share && (pending || readError)) return;
           const target = (actionName === "pick" ? options : selected())[Number(index)];
           if (!target) return;
           const id = pathKey(target.path);
+          // Relinking a folder must not silently restore a previous opt-in.
+          for (const driver of skillProviders) shared?.delete(skillKey(target, driver));
           if (automatic.has(id)) {
             if (!excluded.delete(id)) excluded.add(id);
           } else {
@@ -886,9 +897,17 @@ function createSetup(api) {
       get("message").textContent = t("Use Cancel or × to discard your changes.", "如需放弃更改，请点击“取消”或 ×。");
       return true;
     });
+    get("options").addEventListener("focusin", ({ target }) => {
+      const previous = get("options").querySelector('button[tabindex="0"]');
+      if (previous) previous.tabIndex = -1;
+      target.tabIndex = 0;
+    });
     modal.addEventListener("input", ({ target }) => {
       if (saving || target === get("base")) return;
-      if (target === get("search")) return drawProjects();
+      if (target === get("search")) {
+        get("options").scrollTop = 0;
+        return drawProjects();
+      }
       edited = true;
       problem = "";
       if (target === path) customPath = true;
@@ -928,7 +947,7 @@ function createSetup(api) {
       const latest = api.projects().find(p => p.id === project.id && p.path === project.path);
       if (!latest || JSON.stringify(latest.folders) === JSON.stringify(project.folders)) return;
       const [kind, i] = (document.activeElement?.dataset.mtaAction ?? "").split("-");
-      const entries = () => kind === "pick" ? options : kind === "remove" ? selected() : [];
+      const entries = () => ["pick", "claudeshare", "codexshare"].includes(kind) ? options : kind === "remove" ? selected() : [];
       const focused = entries()[Number(i)];
       project.folders = latest.folders;
       updateAutomatic(latest);
@@ -936,7 +955,7 @@ function createSetup(api) {
       preview();
       if (focused) {
         const index = entries().findIndex(f => pathKey(f.path) === pathKey(focused.path));
-        (action(kind + "-" + index) || get("search")).focus({ preventScroll: true });
+        (action(kind + "-" + index) || action("pick-" + index) || get("search")).focus();
       }
     };
     modal.addEventListener("close", () => {
@@ -952,6 +971,6 @@ function createSetup(api) {
 }
 
 module.exports = {
-  createSetup, instructions, readSections, validPath, validation, mergeFolders, addedFolders,
+  createSetup, projectRow, skillSources, skillKey, instructions, readSections, validPath, validation, mergeFolders, addedFolders,
   setupLanguage, setupTemplate, homeChoices, homePathError, suggestHome, bindSetupActions, sidebarPreview, moveChoiceFocus,
 };

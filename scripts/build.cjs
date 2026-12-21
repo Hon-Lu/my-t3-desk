@@ -4,7 +4,6 @@ const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 
 const { closeScript } = require("./close-confirmation.cjs");
-const { prepareComposerUsage } = require("./composer-usage.cjs");
 const { prepareAgents } = require("./agents.cjs");
 const { prepareRuntime } = require("./agents-tools.cjs");
 const { preparePreview } = require("./render-theme.cjs");
@@ -50,9 +49,12 @@ if (!html.includes("<head>") || !html.includes("</head>") || !html.includes("t3c
 const css = fs.readFileSync(path.join(root, "src", "codex.css"), "utf8");
 const runtime = prepareRuntime();
 const agents = prepareAgents(source, runtime?.manifest);
-const patches = new Map(
-  [preparePreview(source, css), prepareComposerUsage(source), ...agents.patches].map(({ name, js }) => [name, js]),
-);
+// A second writer would silently replace the first, even if both patches passed.
+const patches = new Map();
+for (const { name, js } of [preparePreview(source, css), ...agents.patches]) {
+  if (patches.has(name)) throw new Error("Duplicate T3 asset patch: " + name);
+  patches.set(name, js);
+}
 
 const close = closeScript(patches);
 

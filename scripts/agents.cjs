@@ -1,5 +1,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
+const { patchComposerUsage } = require("./composer-usage.cjs");
 const { bindTools, patchLaunch } = require("./agents-tools.cjs");
 const { patchNavigation } = require("./agents-navigation.cjs");
 const { bindSidebar } = require("./agents-sidebar.cjs");
@@ -25,6 +26,11 @@ function patchSkillCatalog(js, main) {
   return 'import{myT3Agents as myT3SkillOwner}from"./' + main + '";\n' +
     js.replace(snapshot[0], () => snapshot[0].replace(selected, () =>
       "myT3SkillOwner.catalog(" + [selected, snapshot[1], snapshot[5], snapshot[6]].join(",") + ")"));
+}
+
+// ChatView is one asset. Apply both extensions before publishing its cache key.
+function patchChatView(js, main) {
+  return patchComposerUsage(patchSkillCatalog(js, main));
 }
 
 function patchSkillMessage(js) {
@@ -264,7 +270,7 @@ function prepareAgents(source, runtime) {
     ["ownerWindow", (js) => patchLaunch(js, one)],
     ["sourceControlAppAccessToast", patchDraft],
     ["PierreEntryIcon", skillTerminal],
-    ["ChatView", (js) => patchSkillCatalog(js, assets.find(f => /^main-[\w-]+\.js$/.test(f)))],
+    ["ChatView", (js) => patchChatView(js, assets.find(f => /^main-[\w-]+\.js$/.test(f)))],
     ["ReadOnlyThreadTimeline", patchSkillMessage],
     ["RightPanelTabs", patchTabs],
   ].map(([prefix, patch]) => {
@@ -279,4 +285,4 @@ function prepareAgents(source, runtime) {
   return { patches, css: ["app.css", "setup.css", "panels.css"].map(read).join("\n") };
 }
 
-module.exports = { prepareAgents, patchDraft, patchMain, sidebarActions, subagentImports };
+module.exports = { prepareAgents, patchChatView, patchDraft, patchMain, sidebarActions, subagentImports };
