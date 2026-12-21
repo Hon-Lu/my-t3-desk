@@ -111,10 +111,27 @@ test("the native row reflows on a rename or resize without measuring its own scr
 function setup() {
   const pins = createPinPolicy();
   const actions = [];
+  const rows = {};
+  let revisions = {};
+  function update(ref, patch, user = true) {
+    const key = ref.environmentId + ":" + ref.threadId;
+    const next = { ...(rows[key] ?? closed), ...patch };
+    if (!next.isOpen && !next.surfaces.length) delete rows[key];
+    else rows[key] = next;
+    if (user) revisions = { ...revisions, [key]: (revisions[key] ?? 0) + 1 };
+  }
   const right = {
     getState: () => ({
-      show: (ref, pin) => actions.push(["show", ref, pin]),
-      close: (ref) => actions.push(["close", ref]),
+      byThreadKey: rows, userActionRevisionByThreadKey: revisions,
+      show(ref, pin, open = true) {
+        actions.push(["show", ref, pin]);
+        update(ref, { isOpen: open, ...(pin && { activeSurfaceId: null }) });
+      },
+      close(ref) {
+        actions.push(["close", ref]);
+        update(ref, { isOpen: false });
+      },
+      setMaximized(ref, maximized) { update(ref, { maximized }, false); },
     }),
   };
   let ctx;
@@ -125,7 +142,7 @@ function setup() {
   const state = createSurfaceState(api, { pins, right }, panels);
   const first = { environmentId: "env", id: "a" }, second = { environmentId: "env", id: "b" };
   const draft = { id: "blank", draftId: "123" };
-  const groups = [[first, [{ id: "1" }, draft]], [second, [{ id: "2" }]]];
+  const groups = [[first, [{ id: "1" }, draft, { id: "3" }]], [second, [{ id: "2" }]]];
   function visit(id, rows = groups) {
     const pair = rows.find(([, chats]) => chats.some((t) => t.id === id));
     ctx = pair ? {
@@ -137,7 +154,7 @@ function setup() {
     ...state.get(), node: "host", obscuresChat,
   });
   visit("1");
-  return { actions, pins, state, mount, visit, panels };
+  return { actions, pins, state, mount, visit, panels, rows, update, groups };
 }
 
 test("a task update can wake the pin without any Inbox count or unread memory", () => {
@@ -221,15 +238,17 @@ test("task counts and unread memory indicators update independently while anothe
   assert.equal(state.get(), null);
 });
 
-test("a pin is local to its chat, including drafts. Ordinary threads have no pins", () => {
+test("a pin belongs to one Agent including drafts, never to ordinary chats or a removed Agent", () => {
   const { actions, pins, state, visit } = setup();
   assert.equal(state.get().kind, "tasks");
   state.show("memory");
   assert.deepEqual(actions.pop(), ["show", { environmentId: "env", threadId: "1" }, true]);
   visit("blank");
-  assert.equal(state.get().kind, "tasks");
+  assert.equal(state.get().kind, "memory");
   assert.ok(pins.keys.has("env:blank"));
-  state.show("memory", null, "env:1");
+  state.show("tasks", null, "env:1");
+  assert.equal(state.get().kind, "memory");
+  visit("2");
   assert.equal(state.get().kind, "tasks");
   visit("ordinary");
   assert.equal(state.get(), null);
@@ -240,6 +259,95 @@ test("a pin is local to its chat, including drafts. Ordinary threads have no pin
   assert.equal(pins.keys.size, 0);
   visit("1");
   assert.equal(state.get().kind, "tasks");
+});
+
+const ref = (threadId, environmentId = "env") => ({ environmentId, threadId });
+
+test("pin visibility follows only the visited chat, retaining native tabs and their local data", () => {
+  const { state, actions, visit, rows, mount, update } = setup();
+  const tabs = ["terminal", "file", "diff", "sideChat", "browser", "thread"].map(kind => ({ kind, id: kind }));
+  rows["env:3"] = { isOpen: true, activeSurfaceId: "terminal", surfaces: tabs, maximized: true };
+  rows["env:ordinary"] = opened;
+  rows["env:2"] = opened;
+  state.show("memory");
+  const stale = mount();
+  visit("3");
+  assert.equal(state.get().kind, "memory");
+  assert.deepEqual(rows["env:3"], { isOpen: true, activeSurfaceId: null, surfaces: tabs, maximized: false });
+  assert.equal(rows["env:3"].surfaces, tabs);
+  assert.deepEqual(rows["env:1"].surfaces, []);
+  const cleanup = mount();
+  stale();
+  assert.equal(actions.at(-1)[0], "render");
+  cleanup();
+  update(ref("3"), { activeSurfaceId: "diff" });
+  visit("3");
+  visit("blank");
+  assert.equal(rows["env:blank"], undefined);
+  assert.equal(rows["env:3"].activeSurfaceId, "diff");
+  visit("2");
+  visit("ordinary");
+  assert.equal(rows["env:ordinary"], opened);
+  assert.equal(rows["env:2"], opened);
+});
+
+test("closing a pin propagates through empty chats even if T3 drops the source row", () => {
+  const { state, rows, visit, update } = setup();
+  state.show("tasks");
+  update(ref("1"), { isOpen: false });
+  assert(!rows["env:1"]);
+  rows["env:3"] = opened;
+  visit("blank");
+  visit("3");
+  assert.deepEqual(rows["env:3"], { ...opened, isOpen: false, activeSurfaceId: null });
+  state.show("tasks");
+  for (let i = 0; i < 6; i++) {
+    visit("blank");
+    visit("1");
+    visit("3");
+    assert.equal(rows["env:1"].isOpen, true);
+    assert.equal(rows["env:blank"].isOpen, true);
+  }
+});
+
+test("an explicit native action during navigation wins, and sync never replays a pin", () => {
+  const { state, rows, visit, update, actions } = setup();
+  state.show("memory");
+  actions.length = 0;
+  update(ref("3"), opened);
+  visit("3");
+  visit("3");
+  assert.deepEqual(rows["env:3"], opened);
+  assert(!actions.some(([key]) => key === "show" || key === "close"));
+  visit("blank");
+  assert(!rows["env:blank"]);
+  state.show("tasks");
+  update(ref("1"), { isOpen: false });
+  visit("1");
+  assert(!rows["env:1"]);
+});
+
+test("only Agent pins travel, and an obscuring sheet or maximized pin yields to the chat", () => {
+  const { state, visit, rows, mount, groups } = setup();
+  state.show("memory");
+  mount(true)();
+  rows["env:blank"] = opened;
+  visit("blank");
+  assert.deepEqual(rows["env:blank"], { ...opened, isOpen: false, activeSurfaceId: null });
+  assert.equal(state.get().kind, "memory");
+  state.show("memory");
+  mount()();
+  rows["env:blank"].maximized = true;
+  visit("3");
+  assert(!rows["env:3"]);
+  state.show("instructions");
+  visit("blank");
+  assert.equal(state.get().kind, "memory");
+  assert.equal(rows["env:blank"].maximized, true);
+  const other = { ...groups[0][0], environmentId: "other" };
+  visit("blank", [[other, groups[0][1]]]);
+  assert.equal(state.get().kind, "tasks");
+  assert(!rows["other:blank"]);
 });
 
 test("switching the native surface suspends the page without destroying it", () => {
@@ -253,7 +361,7 @@ test("switching the native surface suspends the page without destroying it", () 
   assert.deepEqual(actions.pop(), ["suspend"]);
   state.show("memory");
   mount();
-  assert.deepEqual(actions.pop(), ["render", "host", "memory"]);
+  assert.deepEqual(actions.pop(), ["render", "host", "memory", {}]);
   stop();
   visit("2");
   assert.equal(renders, 1);

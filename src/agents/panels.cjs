@@ -684,8 +684,8 @@ const recentMemoryLimit = 5;
 function createPanels(api) {
   const { historyLimit } = api.taskRules || require("./journal.cjs");
   const model = createPanelModel(api);
-  // The native dock may replace its host when it collapses or moves into a
-  // sheet. Keep only this chat's page state, never detached controls or timers.
+  // A dock remount within one chat can restore a form. Crossing a chat
+  // boundary uses only the Agent's reading position (see snapshot).
   const pages = new Map();
   let mounted, session, feed, memoryChoice;
   let taskUnread = new Set();
@@ -845,7 +845,7 @@ function createPanels(api) {
     }
   }
 
-  function render(container, kind) {
+  function render(container, kind, reading = {}) {
     const ctx = api.current();
     const locale = api.locale?.() ?? "en";
     if (!["memory", "tasks", "instructions"].includes(kind) || !ctx?.agent) return destroy();
@@ -860,9 +860,10 @@ function createPanels(api) {
     suspend();
     observe(ctx);
     session = identity;
-    const saved = pages.get(kind);
+    const saved = pages.get(kind) ?? reading[kind];
     const page = saved && saved.memoryId === memoryId ? saved : {};
     pages.delete(kind);
+    delete reading[kind];
     let { t, labels, status, relative } = panelCopy(locale);
     const root = node("section", "mta-panel");
     const head = node("header", "mta-p-row mta-p-head");
@@ -877,17 +878,30 @@ function createPanels(api) {
       folds = new Map(), delivery = null, trialTop = null,
       group = null, search = "", find = false, modified = false, unreadOnly = false, zeros = false,
       archivePage = 0, scroll = 0 } = page;
-    let history, historyVersion, loadingHistory, historyError, dismissTrack, openingTrack;
+    let history, historyVersion, loadingHistory, historyError, dismissTrack, openingTrack, waitingForReply;
     let memory = kind === "memory" ? feed?.index : null;
     const provider = providers[target?.thread?.provider];
+    // The host may already be hidden during React cleanup. A loading
+    // placeholder may also be shorter than the last reading position.
+    let lastTop = page.top ?? 0, pendingTop = page.top || null;
+    content.addEventListener("scroll", () => { lastTop = content.scrollTop; }, { passive: true });
     function snapshot() {
+      const top = pendingTop ?? (content.getClientRects?.().length === 0 ? lastTop : content.scrollTop);
+      // Keep identifiers and plain navigation state only. Rebuild controls,
+      // references and confirmations against the destination chat's live data.
+      if (kind === "tasks") {
+        reading.tasks = { category, selected: tracking?.versionTask?.id ?? selected, folds, delivery,
+          search, archivePage, scroll, top: trialTop ?? tracking?.top ?? top };
+      } else if (kind === "memory" && memoryId && !browsing) {
+        reading.memory = { memoryId, selected, group, search, find, modified, unreadOnly, zeros, scroll, top };
+      }
       return { memoryId, info, selected, category, tracking, group, search, find, modified, folds, delivery, trialTop,
-        unreadOnly, zeros, archivePage, scroll, top: content.scrollTop };
+        unreadOnly, zeros, archivePage, scroll, top };
     }
     let observer, replyObserver, landing, afterMeasure, keepVisible, tabIndicator;
     // A delayed history load can move the requested row. Yield immediately
     // if the reader starts scrolling, typing, or interacting with another row.
-    const cancelLanding = () => { landing = null; afterMeasure = null; keepVisible = null; };
+    const cancelLanding = () => { landing = null; afterMeasure = null; keepVisible = null; pendingTop = null; };
     for (const event of ["wheel", "pointerdown", "keydown", "touchstart"])
       content.addEventListener(event, cancelLanding, { passive: true });
     const replyMeasures = new WeakMap();
@@ -949,7 +963,8 @@ function createPanels(api) {
       const fields = [...content.querySelectorAll("input,.mta-p-select")];
       const focused = document.activeElement;
       const branch = focused?.getAttribute?.("data-mta-branch");
-      const edge = content.scrollTop && content.getBoundingClientRect?.();
+      // A short loading placeholder has the wrong anchor for the saved page.
+      const edge = pendingTop == null && content.scrollTop && content.getBoundingClientRect?.();
       const anchor = edge && [...content.querySelectorAll("[data-mta-branch]")].find(el => {
         const rect = el.getBoundingClientRect();
         return rect.bottom > edge.top && rect.top < edge.bottom;
@@ -963,7 +978,7 @@ function createPanels(api) {
       paint();
       const replacement = branch ? branchButton(branch) : tab ? content.querySelector('.mta-p-tab[aria-pressed="true"]') :
         content.querySelectorAll("input,.mta-p-select")[index];
-      if (anchor && !landing) {
+      if (anchor && !landing && pendingTop == null) {
         const kept = branchButton(anchor.getAttribute("data-mta-branch"));
         if (kept) {
           // A rebuilt "Show more" button is hidden and has a zero rect until
@@ -1045,7 +1060,7 @@ function createPanels(api) {
       // previous account. Remount to invalidate its controls and pending reads.
       suspend();
       pages.set("memory", { memoryId: id, info, group, find, search, modified, zeros });
-      render(container, "memory");
+      render(container, "memory", reading);
       if (restore) container.querySelectorAll(".mta-p-provider")[0]?.focus({ preventScroll: true });
       api.changed();
     }
@@ -1149,7 +1164,7 @@ function createPanels(api) {
       }
     }
 
-    function paint(top = content.scrollTop) {
+    function paint(top = pendingTop ?? content.scrollTop) {
       if (!current()) return;
       const home = memory?.groups.find((g) => g.home);
       if (home) home.name = ctx.agent.name;
@@ -1163,6 +1178,7 @@ function createPanels(api) {
       dismissTrack?.();
       header();
       footer.replaceChildren();
+      waitingForReply = false;
       afterMeasure = null;
       replyObserver?.disconnect();
       content.replaceChildren();
@@ -1190,8 +1206,18 @@ function createPanels(api) {
         }
       }
       if (tabIndicator && !content.contains(tabIndicator)) tabIndicator = null;
-      content.scrollTop = top;
+      const restoring = pendingTop != null && top === pendingTop;
+      function restoreTop() {
+        content.scrollTop = top;
+        lastTop = content.scrollTop;
+        pendingTop = !error && !landing && lastTop + 1 < top &&
+          (loadingHistory || (kind === "memory" && !memory) || waitingForReply) ? top : null;
+      }
+      restoreTop();
       if (landing) positionReply();
+      // Clipping a long reply and revealing its toggle can move the browser's
+      // scroll anchor. Reapply the saved position after that first measurement.
+      else if (restoring && replyObserver) afterMeasure = restoreTop;
     }
 
     function receive(next, top) {
@@ -2731,6 +2757,8 @@ function createPanels(api) {
       }
       const wanted = [...versions];
       api.taskReplies?.select(ctx, task, wanted, prompts);
+      waitingForReply = wanted.some(version => api.taskReplies?.state?.(version) === "loading") ||
+        [...prompts.keys()].some(id => api.taskReplies?.state?.({ id }) === "loading");
       if (landing) landing.loading = wanted.some(version =>
         replyKey(task, version) === landing.key && api.taskReplies?.state?.(version) === "loading");
       const verified = new Map();
