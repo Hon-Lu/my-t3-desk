@@ -43,11 +43,12 @@ function patchStore(js) {
     "panel state transition");
   // Route the pin action through show() so user revisions, side-chat routing
   // and the thread details popover use the same logic as a normal panel action.
+  // A pin can also be selected while closed, without briefly opening a sheet.
   js = replaceOnce(js,
     /show:([\w$]+)=>([\w$]+)\(([\w$]+)=>([\w$]+)\(\3,([\w$]+)\(\1\),([\w$]+)=>\6\.isOpen\?\6:\{\.\.\.\6,isOpen:!0\}\)\),close:/g,
     (all, ref, set, state, action, scope, row) => all
-      .replace("show:" + ref + "=>", "show:(" + ref + ",myT3Pin=false)=>")
-      .replace(row + ".isOpen?", "myT3Pin?{..." + row + ",isOpen:true,activeSurfaceId:null}:" + row + ".isOpen?"),
+      .replace("show:" + ref + "=>", "show:(" + ref + ",myT3Pin=false,myT3Open=true)=>")
+      .replace(row + ".isOpen?", "myT3Pin?{..." + row + ",isOpen:myT3Open,activeSurfaceId:null}:" + row + ".isOpen?"),
     "show panel");
   for (const type of ["Browser", "File"]) {
     const pattern = new RegExp(

@@ -4,11 +4,14 @@ function scopeOf(ctx) {
   return ctx && ctx.environmentId + ":" + ctx.thread.id;
 }
 
-// Keep the choice per chat in this window. Never save custom surface kinds
-// in T3's native store or close a file to display a pin.
+// Only the two pins travel between an Agent's chats in this window. The
+// selection scope, native surfaces and panel width always belong to T3.
+const ownerOf = (agent, environmentId = agent.environmentId) => JSON.stringify([environmentId, agent.id]);
+
 function createSurfaceState(api, native, panels) {
   const listeners = new Set();
-  const choices = new Map();
+  const desks = new Map();
+  let desk, revisions;
   let snapshot = null, mounted = null, bookmark = null, reader = null;
   const subscribe = (fn) => {
     listeners.add(fn);
@@ -18,7 +21,7 @@ function createSurfaceState(api, native, panels) {
   function display() {
     if (!mounted || mounted.key !== snapshot?.key || mounted.kind !== snapshot.kind ||
         scopeOf(api.current()) !== mounted.key) return;
-    panels.render(mounted.node, mounted.kind);
+    panels.render(mounted.node, mounted.kind, desk.reading);
     if (bookmark && mounted.kind === "tasks") {
       const message = bookmark;
       bookmark = null;
@@ -26,7 +29,9 @@ function createSurfaceState(api, native, panels) {
     }
   }
   function mount(view) {
+    if (!snapshot || view.key !== snapshot.key || view.kind !== snapshot.kind) return;
     mounted = view;
+    desk.obscures = view.obscuresChat;
     display();
     return () => {
       if (mounted !== view) return;
@@ -35,27 +40,58 @@ function createSurfaceState(api, native, panels) {
     };
   }
 
+  function enter(ctx, key, right) {
+    const rows = right?.byThreadKey, actions = right?.userActionRevisionByThreadKey;
+    if (snapshot) {
+      const old = rows?.[snapshot.key];
+      // Closing the last pin can remove the entire native row. An untouched
+      // empty chat, on the other hand, has no visibility preference to pass on.
+      if (snapshot.kind === "instructions" || old?.activeSurfaceId != null) desk.open = null;
+      else if (old?.isOpen) desk.open = !desk.obscures && !old.maximized;
+      else if (old || actions?.[snapshot.key] || desk.open != null) desk.open = false;
+      panels.destroy(true);
+      mounted = bookmark = reader = null;
+    }
+    desk = null;
+    if (!ctx) return;
+    const owner = ownerOf(ctx.agent, ctx.environmentId);
+    desk = desks.get(owner);
+    if (!desk) {
+      desk = { kind: "tasks", reading: {} };
+      desks.set(owner, desk);
+    }
+    // A file, side chat, etc. opened explicitly during navigation wins.
+    // Do this once at the boundary, never on a subsequent unread/route refresh.
+    if (!rows || desk.open == null || actions?.[key] !== revisions?.[key]) return;
+    const ref = { environmentId: ctx.environmentId, threadId: ctx.thread.id };
+    const target = rows[key];
+    if (target?.maximized) right.setMaximized(ref, false);
+    // T3's toolbar reopens the last selection. Pick the pin even when
+    // collapsed so reopening never lands on an unrelated native tab.
+    if (!!target?.isOpen !== desk.open || target?.activeSurfaceId != null)
+      right.show(ref, true, desk.open);
+  }
+
   function sync(ctx, groups) {
     if (groups) {
-      const keys = native.pins.keys;
+      const keys = native.pins.keys, owners = new Set();
       keys.clear();
       for (const [agent, rows] of groups) {
+        owners.add(ownerOf(agent));
         for (const row of rows) keys.add(agent.environmentId + ":" + row.id);
       }
-      for (const key of choices.keys()) if (!keys.has(key)) choices.delete(key);
+      for (const id of desks.keys()) if (!owners.has(id)) desks.delete(id);
     }
     const key = scopeOf(ctx);
-    if (snapshot && (snapshot.key !== key || snapshot.agent !== ctx?.agent.id)) {
-      panels.destroy(true);
-      bookmark = null;
-      if (reader !== key) reader = null;
-    }
+    if ((snapshot?.key ?? null) !== key || snapshot?.agent !== ctx?.agent.id)
+      enter(ctx, key, native.right?.getState());
+    revisions = native.right?.getState().userActionRevisionByThreadKey;
     const unread = panels.observe(ctx);
     let next = null;
     if (ctx) {
       next = {
         key, agent: ctx.agent.id,
-        kind: reader === key ? "instructions" : choices.get(key) || "tasks",
+        kind: reader === key ? "instructions" : desk.kind,
         locale: api.locale(), count: panels.count(), unread, taskUnread: panels.taskUnread?.(),
       };
     }
@@ -71,8 +107,9 @@ function createSurfaceState(api, native, panels) {
   function show(kind, message, expected) {
     const ctx = api.current(), key = scopeOf(ctx);
     if (!ctx || (expected && key !== expected)) return;
+    if (snapshot?.key !== key || snapshot.agent !== ctx.agent.id) sync(ctx);
     reader = kind === "instructions" ? key : null;
-    if (!reader) choices.set(key, kind);
+    if (!reader) desk.kind = kind;
     sync(ctx);
     bookmark = message || null;
     native.right.getState().show({ environmentId: ctx.environmentId, threadId: ctx.thread.id }, true);
@@ -224,7 +261,7 @@ function createSurfaces(api, native, panels, glyphs) {
     const obscuresChat = props.mode === "sheet" || !!props.maximized;
     React.useLayoutEffect(() => {
       if (active && visible) return state.mount({ key, kind: active, node: ref.current, obscuresChat });
-    }, [key, active, visible, obscuresChat]);
+    }, [key, page?.agent, active, visible, obscuresChat]);
     if (!active) return children;
     return h("div", { className: "mta-host", ref });
   }

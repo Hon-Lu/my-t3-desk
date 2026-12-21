@@ -2695,6 +2695,241 @@ test("Track recovers from an unreadable menu, ignores a late lookup and keeps ex
   assert.ok(host.find("input"));
 });
 
+// Exercise the same chat boundary as the sidebar and a card's openThread.
+// React may unmount the previous host either before or after route sync.
+function routedDock(f) {
+  const { api, panels, ctx, host } = f;
+  const { createSurfaceState } = require("../src/agents/surfaces.cjs");
+  const other = { ...ctx.thread, id: "other", title: "Other chat" };
+  const rows = [ctx.thread, other];
+  let current, cleanup;
+  api.current = () => current;
+  api.locale = () => "en";
+  const state = createSurfaceState(api, { right: { getState: () => ({ show() {} }) } }, panels);
+  const mount = () => { cleanup = state.mount({ ...state.get(), node: host, obscuresChat: false }); };
+  function visit(thread, extra, late = false) {
+    const release = cleanup;
+    if (!late) release?.();
+    current = thread && { ...ctx, threads: rows, thread, ...extra };
+    state.sync(current);
+    if (thread) mount();
+    if (late) release?.();
+  }
+  api.openThread = async id => visit(rows.find(row => row.id === id), {}, true);
+  function pin(kind) {
+    cleanup?.();
+    state.show(kind);
+    mount();
+  }
+  visit(ctx.thread);
+  return { ...f, visit, pin, other, state };
+}
+
+test("an Agent task list follows a card jump, rebinds its footer and never reuses a tracking draft", async t => {
+  const f = dock(t);
+  const card = f.model.change(f.ctx, input, "create");
+  const { host, other, visit, ctx, actions, panels } = routedDock(f);
+  visit(other);
+  host.find("Working").click();
+  const list = host.find("mta-p-content");
+  list.scrollTop = 112;
+  list.dispatchEvent(new Event("scroll"));
+  // A removed host can report zero before the layout-effect cleanup.
+  list.getClientRects = () => [];
+  list.scrollTop = 0;
+  host.find("mta-p-card-chat").click();
+  await Promise.resolve();
+  assert.equal(host.find("Working")["aria-pressed"], "true");
+  assert.equal(host.find("mta-p-content").scrollTop, 112);
+  assert.match(host.find("footer").textContent, /Friday checks/);
+  assert.deepEqual(actions, []);
+  panels.track();
+  host.find("input").value = "Never share this draft";
+  host.find("input").dispatchEvent(new Event("input"));
+  visit(other);
+  assert(!host.find("input"));
+  assert(host.find(card.title));
+  assert.match(host.find("footer").textContent, /Other chat/);
+  assert.equal(host.find("mta-p-content").scrollTop, 112);
+  visit(ctx.thread);
+  assert(!host.find("input"));
+  assert.equal(f.model.tasks(ctx).length, 1);
+});
+
+test("manual navigation keeps the task, round, reply and list positions, not an acceptance", async t => {
+  const f = pagedHistory(t);
+  f.messages.push(...f.replies);
+  const { ctx, host, other, state, visit, actions, model, listeners } = routedDock(f);
+  host.find("mta-p-content").scrollTop = 213;
+  host.find(input.title).click();
+  host.find("Show earlier rounds").click();
+  host.find("Round 14").click();
+  host.find("Previous versions").click();
+  host.find("Read reply v13").click();
+  host.find("Accept task…").click();
+  const staleAccept = host.find("Accept and close");
+  assert(staleAccept);
+  host.find("mta-p-content").scrollTop = 358;
+  visit(other, {}, true);
+  assert(!host.find("Accept and close"));
+  staleAccept.click();
+  assert.notEqual(model.tasks(ctx)[0].state, "done");
+  assert.equal(host.find("mta-p-content").scrollTop, 358);
+  assert.equal(host.find("Round 14")["aria-expanded"], "true");
+  assert.equal(host.find("Read reply v13")["aria-expanded"], "true");
+  assert(host.find("Reference in “Other chat”"));
+  host.find("Open original chat").click();
+  await Promise.resolve();
+  assert.equal(state.get().key, "local:chat");
+  assert(!host.find("Reference in “Other chat”"));
+  assert.equal(host.find("mta-p-content").scrollTop, 358);
+  assert.equal(host.find("Round 14")["aria-expanded"], "true");
+  assert.equal(host.find("Read reply v13")["aria-expanded"], "true");
+  assert.deepEqual(actions, []);
+  host.find("Back to list").click();
+  assert.equal(host.find("mta-p-content").scrollTop, 213);
+  assert.equal(listeners.size, 0);
+});
+
+test("a short loading placeholder cannot take the scroll anchor from the arriving reply or the user", t => {
+  const f = dock(t);
+  f.messages.push(first);
+  f.model.change(f.ctx, input, "create", first);
+  let pending = false, measured;
+  f.api.taskReplies = { release() {}, select() {}, find() {}, version: 0, state: () => pending ? "loading" : "found" };
+  globalThis.ResizeObserver = class {
+    constructor(resize) { measured = () => resize([]); }
+    observe() {}
+    disconnect() {}
+  };
+  t.after(() => { delete globalThis.ResizeObserver; });
+  const { ctx, api, state, visit, host, other } = routedDock(f);
+  const make = document.createElement;
+  document.createElement = tag => {
+    const element = make(tag);
+    let offset = 0;
+    Object.defineProperty(element, "scrollTop", {
+      get: () => offset,
+      set: value => { offset = pending ? Math.min(value, 60) : value; },
+    });
+    return element;
+  };
+  host.find(input.title).click();
+  const content = () => host.find("mta-p-content");
+  content().scrollTop = 310;
+  function navigate(thread) {
+    pending = true;
+    f.messages.length = 0;
+    visit(thread);
+    assert.equal(content().scrollTop, 60);
+  }
+  function finish() {
+    pending = false;
+    f.messages.push(first);
+    api.taskReplies.version++;
+    state.sync(api.current());
+  }
+  navigate(other);
+  finish();
+  content().scrollTop += 40; // Native scroll anchoring as the toggle appears.
+  measured();
+  assert.equal(content().scrollTop, 310);
+  navigate(ctx.thread);
+  content().dispatchEvent(new Event("wheel"));
+  content().scrollTop = 17;
+  finish();
+  assert.equal(content().scrollTop, 17);
+  content().dispatchEvent(new Event("wheel"));
+  content().scrollTop = 29;
+  measured();
+  assert.equal(content().scrollTop, 29);
+});
+
+test("recent and archived pages survive switching pins and threads but ignore obsolete archive reads", async t => {
+  const f = dock(t);
+  const requests = [];
+  f.api.taskHistory = { release() {}, version: () => 1,
+    history: () => new Promise(resolve => requests.push(resolve)) };
+  const { host, visit, pin, ctx, other } = routedDock(f);
+  host.find("Accepted").click();
+  pin("memory");
+  visit(other);
+  pin("tasks");
+  assert.equal(host.find("Accepted")["aria-pressed"], "true");
+  host.find("Archived tasks").click();
+  visit(ctx.thread);
+  const task = { id: "old", title: "Archived delivery", state: "done", updatedAt: 2, closedAt: 2,
+    threadId: "closed", threadTitle: "Past", versions: [{ id: "m", rev: "r", at: 1, acceptedAt: 2 }] };
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  requests[1]([task]);
+  await settle();
+  const field = host.find("input"), content = host.find("mta-p-content");
+  content.querySelector = () => content.find("mta-p-results");
+  field.value = "delivery";
+  field.dispatchEvent(new Event("input"));
+  content.scrollTop = 87;
+  visit(other);
+  requests[0]([]);
+  await settle();
+  assert.match(host.textContent, /Loading archived/);
+  requests[2]([task]);
+  await settle();
+  assert.equal(host.find("input").value, "delivery");
+  assert(host.find(task.title));
+  assert.equal(host.find("mta-p-content").scrollTop, 87);
+});
+
+test("Memory shares a source, search and reading position only inside the same Agent and account", async t => {
+  const f = dock(t);
+  let scans = 0;
+  f.api.memories = async () => { scans++; return sources; };
+  const { host, ctx, visit, pin, other, state } = routedDock(f);
+  pin("memory");
+  await Promise.resolve();
+  host.find("Updated").click();
+  host.find("D:/App").click();
+  const field = host.find("input"), content = host.find("mta-p-content");
+  content.querySelector = () => content.find("mta-p-results");
+  field.value = "changed";
+  field.dispatchEvent(new Event("input"));
+  content.scrollTop = 55;
+  host.find("Test changed").click();
+  host.find("mta-p-content").scrollTop = 62;
+  visit(other);
+  assert.equal(scans, 1);
+  assert.match(host.find("footer").textContent, /Other chat/);
+  assert.equal(host.find("mta-p-content").scrollTop, 62);
+  host.find("Back to list").click();
+  assert.equal(host.find("input").value, "changed");
+  assert.equal(host.find("mta-p-content").scrollTop, 55);
+  assert(host.find("Reference in Other chat"));
+  visit(null);
+  assert.equal(state.get(), null);
+  assert.equal(host.children.length, 0);
+  assert.equal(getEventListeners(window, "focus").length, 0);
+  visit(ctx.thread, { agent: { ...ctx.agent, id: "second" } });
+  assert.equal(state.get().kind, "tasks");
+  pin("memory");
+  await Promise.resolve();
+  assert(!host.find("input"));
+  visit(ctx.thread);
+  await Promise.resolve();
+  assert.equal(host.find("input").value, "changed");
+  host.find("Back to recent memories").click();
+  assert.equal(host.find("Updated")["aria-pressed"], "true");
+  host.find("D:/App").click();
+  visit(other, { memoryAccount: "new login" });
+  await Promise.resolve();
+  assert(!host.find("input"));
+  assert.equal(host.find("Just learned")["aria-pressed"], "true");
+  host.find("Updated").click();
+  visit({ ...ctx.thread, provider: "codex" });
+  await Promise.resolve();
+  assert.equal(host.find("Just learned")["aria-pressed"], "true");
+  assert.equal(getEventListeners(window, "focus").length, 1);
+  assert.equal(getEventListeners(window, "storage").length, 1);
+});
+
 test("suspended state is scoped to the environment, agent, chat and provider instance", (t) => {
   const { ctx, panels, host, show } = dock(t);
   for (const change of [

@@ -454,6 +454,7 @@ function install(native, modules) {
   }
   let ready = false;
   function connect(next) {
+    const previous = ui;
     ui = next;
     if (!ready) {
       ready = true;
@@ -514,6 +515,17 @@ function install(native, modules) {
         )
           schedule();
       }).observe(document.body, { childList: true, subtree: true });
+    } else if (previous.target !== next.target || previous.environmentId !== next.environmentId) {
+      // The sidebar connects in a layout effect. Hand off the pin before
+      // paint, so the destination's previous native pane needn't flash first.
+      // The scheduled render still handles late drafts and changing membership.
+      try {
+        const id = api.activeId(), key = id && next.environmentId + ":" + id;
+        const page = surfaces.get();
+        if (page?.key !== key && (page || native.pins.keys.has(key))) surfaces.sync(api.current());
+      } catch (err) {
+        console.error("Unable to switch Agent panels", err);
+      }
     }
     schedule();
   }
