@@ -449,6 +449,7 @@ const paths = {
   folder: "M3 5h7l2 2h9v12H3z",
   book: "M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14",
   search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M16 16l5 5",
+  swap: "M3 7h17l-4-4M21 17H4l4 4",
   refresh: "M21 11a9 9 0 0 0-16-5L3 8m0-5v5h5m-5 5a9 9 0 0 0 16 5l2-2m0 5v-5h-5",
   branch: "M3 3h6v6H3zM15 3h6v6h-6zM15 15h6v6h-6zM9 6h6M6 9v5q0 4 4 4h5",
   bot: "M7 7h10q4 0 4 4v5q0 4-4 4H7q-4 0-4-4v-5q0-4 4-4M12 7V3H9M8 12v3M16 12v3",
@@ -686,7 +687,7 @@ function createPanels(api) {
   // The native dock may replace its host when it collapses or moves into a
   // sheet. Keep only this chat's page state, never detached controls or timers.
   const pages = new Map();
-  let mounted, session, feed;
+  let mounted, session, feed, memoryChoice;
   let taskUnread = new Set();
   const activity = api.taskActivity;
   const trial = api.taskTrial;
@@ -705,6 +706,13 @@ function createPanels(api) {
   const scope = (ctx) => JSON.stringify([...dimensions(ctx), ctx?.thread?.id]);
   const memoryScope = (ctx) => providers[ctx?.thread?.provider] ? JSON.stringify(dimensions(ctx)) : undefined;
 
+  // One temporary choice per active chat. Drop it if either account changes.
+  function memoryContext(ctx) {
+    if (!memoryChoice || memoryChoice.chat !== scope(ctx)) return ctx;
+    const other = api.alternateMemory(ctx);
+    return other && memoryScope(other) === memoryChoice.id ? other : ctx;
+  }
+
   function suspend() {
     if (!mounted) return;
     const view = mounted;
@@ -720,7 +728,7 @@ function createPanels(api) {
   function destroy(keepObserver = false) {
     suspend();
     pages.clear();
-    session = null;
+    session = memoryChoice = null;
     if (!keepObserver) observe(null);
   }
 
@@ -748,14 +756,15 @@ function createPanels(api) {
     const current = feed;
     if (!current || current.loading || document.visibilityState === "hidden") return;
     if (!force && current.at && Date.now() - current.at < 10000) return;
-    const valid = () => current === feed && current.id === memoryScope(api.current());
-    if (!valid()) return;
+    const target = memoryContext(api.current());
+    const valid = () => current === feed && current.id === memoryScope(memoryContext(api.current()));
+    if (current.id !== memoryScope(target)) return;
     current.loading = true;
     if (force) mounted?.receive?.(current);
     try {
-      const sources = await api.memories(current.controller.signal);
+      const sources = await api.memories(current.controller.signal, target);
       if (!valid()) return;
-      current.index = model.memoryIndex(api.current(), sources);
+      current.index = model.memoryIndex(target, sources);
       current.error = "";
     } catch (e) {
       if (valid()) current.error = e?.message || true;
@@ -771,7 +780,9 @@ function createPanels(api) {
 
   function observe(ctx) {
     observeTasks(ctx);
-    const id = memoryScope(ctx);
+    const target = memoryContext(ctx);
+    if (target === ctx) memoryChoice = null;
+    const id = memoryScope(target);
     if (feed?.id === id) return feed?.unread ?? false;
     feed?.stop();
     feed = null;
@@ -805,17 +816,21 @@ function createPanels(api) {
     event.preventDefault();
     event.stopPropagation();
     const ctx = api.current(), source = feed;
-    if (!source || source.id !== memoryScope(ctx)) return;
+    const target = memoryContext(ctx);
+    if (!source || source.id !== memoryScope(target)) return;
     const { t } = panelCopy(api.locale?.());
     const index = source.index;
     const available = index?.hasUnread(group, modified);
-    const label = !group || modified == null ? t("Mark all as read", "全部标为已读") :
+    const provider = providers[target.thread.provider];
+    const all = target === ctx ? t("Mark all as read", "全部标为已读") :
+      t("Mark all " + provider + " memories as read", "将 " + provider + " 记忆全部标为已读");
+    const label = !group || modified == null ? all :
       modified ? t("Mark updates as read", "将更新标为已读") : t("Mark additions as read", "将新增标为已读");
     try {
       await api.popup(event, trigger, ctx.agent, [{
         id: "read", label, disabled: !available,
         run() {
-          if (!available || source !== feed || source.id !== memoryScope(api.current())) return;
+          if (!available || source !== feed || source.id !== memoryScope(memoryContext(api.current()))) return;
           const undo = index.markAllRead(group, modified);
           if (!undo) return;
           syncReceipts(index.cacheKey);
@@ -835,12 +850,18 @@ function createPanels(api) {
     const locale = api.locale?.() ?? "en";
     if (!["memory", "tasks", "instructions"].includes(kind) || !ctx?.agent) return destroy();
     const identity = scope(ctx);
-    if (mounted?.root.parentNode === container && mounted.kind === kind && mounted.identity === identity) return mounted.sync(locale, ctx);
     if (session !== identity) destroy(true);
-    else suspend();
+    const target = kind === "memory" ? memoryContext(ctx) : null;
+    const memoryId = memoryScope(target);
+    const browsing = !!target && target !== ctx;
+    const canSwitch = browsing || (!!target && !!api.alternateMemory?.(ctx));
+    if (mounted?.root.parentNode === container && mounted.kind === kind && mounted.identity === identity &&
+        mounted.memoryId === memoryId && mounted.canSwitch === canSwitch) return mounted.sync(locale, ctx);
+    suspend();
     observe(ctx);
     session = identity;
-    const page = pages.get(kind) || {};
+    const saved = pages.get(kind);
+    const page = saved && saved.memoryId === memoryId ? saved : {};
     pages.delete(kind);
     let { t, labels, status, relative } = panelCopy(locale);
     const root = node("section", "mta-panel");
@@ -858,9 +879,9 @@ function createPanels(api) {
       archivePage = 0, scroll = 0 } = page;
     let history, historyVersion, loadingHistory, historyError, dismissTrack, openingTrack;
     let memory = kind === "memory" ? feed?.index : null;
-    const provider = providers[ctx.thread?.provider];
+    const provider = providers[target?.thread?.provider];
     function snapshot() {
-      return { info, selected, category, tracking, group, search, find, modified, folds, delivery, trialTop,
+      return { memoryId, info, selected, category, tracking, group, search, find, modified, folds, delivery, trialTop,
         unreadOnly, zeros, archivePage, scroll, top: content.scrollTop };
     }
     let observer, replyObserver, landing, afterMeasure, keepVisible, tabIndicator;
@@ -871,7 +892,7 @@ function createPanels(api) {
       content.addEventListener(event, cancelLanding, { passive: true });
     const replyMeasures = new WeakMap();
     const regions = new Map(), openRows = new Map(), moving = new Map();
-    const view = { kind, root, identity, locale, sync, refresh, track, snapshot, visible: new Set(),
+    const view = { kind, root, identity, memoryId, canSwitch, locale, sync, refresh, track, snapshot, visible: new Set(),
       release: kind === "tasks" ? () => {
         dismissTrack?.();
         stopMotion();
@@ -883,7 +904,11 @@ function createPanels(api) {
       } : null,
       receive: kind === "memory" ? receive : null };
     mounted = view;
-    const current = () => mounted === view && identity === scope(api.current());
+    const current = () => {
+      if (mounted !== view) return false;
+      const live = api.current();
+      return identity === scope(live) && (kind !== "memory" || memoryId === memoryScope(memoryContext(live)));
+    };
 
     const external = (message) => api.translate?.(message) ?? message;
 
@@ -1009,10 +1034,28 @@ function createPanels(api) {
       paint(value ? 0 : scroll);
     }
 
+    function switchMemory(event, btn) {
+      const live = api.current();
+      const next = browsing ? live : api.alternateMemory?.(live);
+      if (!next) return;
+      const restore = document.activeElement === btn;
+      const id = memoryScope(next);
+      memoryChoice = browsing ? null : { chat: identity, id };
+      // Reuse navigation, never a selection, scroll offset or action from the
+      // previous account. Remount to invalidate its controls and pending reads.
+      suspend();
+      pages.set("memory", { memoryId: id, info, group, find, search, modified, zeros });
+      render(container, "memory");
+      if (restore) container.querySelectorAll(".mta-p-provider")[0]?.focus({ preventScroll: true });
+      api.changed();
+    }
+
     function header() {
       root.lang = view.locale === "zh" ? "zh-CN" : "en";
       root.setAttribute("aria-label", labels[kind]);
-      const source = !selected && group && memory?.groups.find((g) => g.path === group);
+      const source = !selected && group && (memory?.groups.find((g) => g.path === group) ??
+        (group === ctx.agent.path ? { ...ctx.agent, home: true } : ctx.agent.folders?.find(f => f.path === group)));
+      const restoreProvider = head.contains(document.activeElement) && document.activeElement?.classList?.contains("mta-p-provider");
       const caption = tracking?.versionTask ? (tracking.reply ? t("Add version", "添加版本") : t("Choose a reply", "选择回复")) :
         tracking ? t("Track task", "跟踪任务") : selected ? (kind === "tasks" ? t("Task details", "任务详情") : t("Memory details", "记忆详情")) : labels[kind];
       head.replaceChildren();
@@ -1045,14 +1088,27 @@ function createPanels(api) {
       const title = node("b", "mta-p-grow mta-p-clip", heading);
       title.title = source?.path || title.textContent;
       head.append(title);
-      if (kind === "memory" && provider) head.append(span("mta-p-provider", provider));
+      if (kind === "memory" && provider) {
+        const other = providers[target.thread.provider === "claude" ? "codex" : "claude"];
+        const label = canSwitch ? t("View " + other + " memories", "查看 " + other + " 记忆") :
+          t("No default " + other + " account is available.", "没有可用的默认 " + other + " 账号。");
+        const toggle = button(label, switchMemory, "mta-p-provider", provider, icon("swap"));
+        toggle.setAttribute("aria-label", provider + " · " + label);
+        toggle.disabled = !canSwitch;
+        if (browsing) toggle.setAttribute("data-browsing", "");
+        head.append(toggle);
+        if (restoreProvider) toggle.focus({ preventScroll: true });
+      }
       if (kind === "tasks") head.append(span("mta-p-agent mta-p-clip", ctx.agent.name));
-      if (kind === "memory" && memory && !error && !selected && !find && !group && !unreadOnly) {
-        head.append(tool(t("Search memories", "搜索记忆"), "search", () => {
+      if (kind === "memory" && provider && !selected && !find && !group && !unreadOnly) {
+        // Keep the switch in place while the other provider loads.
+        const searchButton = tool(t("Search memories", "搜索记忆"), "search", () => {
           find = true;
           paint(0);
           content.querySelector("input").focus();
-        }));
+        });
+        searchButton.disabled = !memory || !!error;
+        head.append(searchButton);
       }
       if (kind !== "tasks") {
         const reload = tool(t("Refresh ", "刷新") + labels[kind], "refresh", () => load(false));
@@ -1075,8 +1131,8 @@ function createPanels(api) {
             "Requests come first, then replies. Follow up to keep working or use the checkmark to close a task. Only you can close it. Further work needs a new task. T3 handles permissions separately.",
             "收件箱优先显示需要你处理的事项，再显示已回复的任务。追问可继续工作，点击勾号可验收整项任务。只有你能结案，后续工作请新建任务。工具授权仍由 T3 处理。"),
           memory: t(
-            "Each tab shows the five latest changes for this provider. Open an entry or use @ to mark it as read. Right-click a category or source to mark that type of change as read. Right-click Memory to mark everything as read. Find older entries under Sources or in search.",
-            "每个分类显示当前模型服务商最近的五条变更。打开单条记忆或使用 @ 引用即可标为已读。右键点击分类或来源可将该类变更标为已读，右键点击记忆标签页可全部标为已读。可在来源中查看或搜索历史记忆。"),
+            "Click the provider name to browse its memories without changing the chat model. Each tab shows the five latest changes. Open an entry or use @ to mark it as read. Right-click a category or source to mark that type of change as read. Right-click Memory to mark everything as read. Find older entries under Sources or in search.",
+            "点击服务商名称可切换查看不同服务商的记忆，不会更改对话模型。每个分类显示最近的五条变更。打开单条记忆或使用 @ 引用即可标为已读。右键点击分类或来源可将该类变更标为已读，右键点击记忆标签页可全部标为已读。可在来源中查看或搜索历史记忆。"),
           instructions: t(
             "The agent’s home folder contains these instructions. T3 provides linked folder paths separately. Each provider decides which files it loads and manages its own memory.",
             "这些指引保存在智能体的主文件夹中。T3 另行提供关联文件夹的路径。各模型服务商会自行决定加载哪些文件，并独立管理记忆。"),
@@ -1223,6 +1279,8 @@ function createPanels(api) {
     }
 
     function referenceMemory(row) {
+      // MCP references are resolved only by the chat's own provider and account.
+      if (browsing) return;
       if (!memory.rows.some((r) => r.id === row.id && r.version === row.version && r.path === row.path)) {
         paint();
         return api.toast(t("This memory has changed. Check its current source before referencing it.", "这条记忆已变更。请先核对当前来源，再进行引用。"));
@@ -1280,7 +1338,7 @@ function createPanels(api) {
       if (row.unread) open.setAttribute("aria-description", unreadLabel(row.modified));
       if (row.pending) open.setAttribute("aria-label", row.title + t(", Pending", "，待整合"));
       return div("mta-p-row mta-p-record", open,
-        tool(t("Reference in " + (ctx.thread.title || "this chat"), "在“" + (ctx.thread.title || "当前对话") + "”中引用"), "at", () => referenceMemory(row)));
+        !browsing && tool(t("Reference in " + (ctx.thread.title || "this chat"), "在“" + (ctx.thread.title || "当前对话") + "”中引用"), "at", () => referenceMemory(row)));
     }
 
     function openGroup(path) {
@@ -1301,13 +1359,14 @@ function createPanels(api) {
       const first = body?.split("\n", 1)[0].replace(/^#+\s*/, "");
       const excerpt = body === row.title || first === row.title ||
         (row.title.endsWith("…") && first?.startsWith(row.title.slice(0, -1)));
-      footer.append(name(ctx.thread.title), action(t("Reference memory", "引用记忆"), "at", true, () => referenceMemory(row)));
+      if (!browsing) footer.append(name(ctx.thread.title), action(t("Reference memory", "引用记忆"), "at", true, () => referenceMemory(row)));
       return node("article", "mta-p-reading",
         div("mta-p-row mta-p-meta", badge(group), name(group.name), relative(row.at, row.detected), pendingBadge(row)),
         !excerpt && inlineMarkdown(node("h2"), row.title), body && markdown(body),
         div("mta-p-origin", span("", provider + " · " + (group.home ? t("Agent folder", "主文件夹") : group.name)), node("code", "", row.path)),
         row.pending && note(t("This note is saved locally. It hasn’t appeared in the Codex memory index yet.",
           "这条笔记已保存在本地，暂未在 Codex 记忆索引中找到。")),
+        browsing ? note(t("Open a " + provider + " chat to reference this memory.", "请在 " + provider + " 对话中引用这条记忆。")) :
         note(t("Tell " + provider + " what to do in your message. Adding a reference only prepares the draft.",
           "在消息中告诉 " + provider + " 需要做什么。引用只会添加到草稿中。")),
         link(t("More from this source", "查看更多同来源的记忆"), () => openGroup(group.path), "right"));
@@ -1454,7 +1513,7 @@ function createPanels(api) {
 
       const groups = memory.groups;
       out.append(div("mta-p-row mta-p-sources", node("b", "mta-p-grow", t("Sources", "来源")),
-        note(ctx.thread.provider === "codex" ? t("Grouped by project", "按项目分组")
+        note(target.thread.provider === "codex" ? t("Grouped by project", "按项目分组")
           : groups.length + t(groups.length === 1 ? " source" : " sources", " 个来源"))));
       let vacant = 0;
       for (const source of groups) {

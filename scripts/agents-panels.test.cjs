@@ -2244,6 +2244,160 @@ test("Pending has independent read state which follows a scoped note through con
   assert.ok(edited.rows[0].unread && edited.rows[0].modified);
 });
 
+function memoryDock(t) {
+  const f = dock(t);
+  f.ctx.agent.folders = [sources[1]];
+  f.api.alternateMemory = ctx => {
+    const provider = ctx.thread.provider === "claude" ? "codex" : "claude";
+    return { ...ctx, memoryAccount: provider + "-login", thread: { ...ctx.thread, provider, instanceId: provider } };
+  };
+  return f;
+}
+
+test("switch Memory in place, retaining the category, source and query but no foreign references or detail", async (t) => {
+  const { api, ctx, panels, host, show } = memoryDock(t);
+  let draft;
+  api.reference = async text => { draft = text; };
+  api.memories = async (_, target) => [
+    { ...sources[0], entries: [] },
+    { ...sources[1], entries: [entry("shared", 1000, { title: "Check " + target.thread.provider })] },
+  ];
+  show("memory");
+  await Promise.resolve();
+  const original = host.find("Reference in Friday checks");
+  assert.ok(original);
+  host.find("Updated").click();
+  const toggle = host.find("View Codex memories");
+  assert.equal(toggle.textContent, "Claude");
+  toggle.focus();
+  toggle.click();
+  await Promise.resolve();
+  assert.equal(document.activeElement, host.find("View Claude memories"));
+  assert.equal(host.find("Updated")["aria-pressed"], "true");
+  assert.match(host.textContent, /Grouped by project/);
+  assert.equal(ctx.thread.provider, "claude");
+  show("tasks");
+  panels.suspend();
+  show("memory");
+  host.find("D:/App").click();
+  const field = host.find("input"), content = host.find("mta-p-content");
+  content.querySelector = () => content.find("mta-p-results");
+  field.value = "Check";
+  field.dispatchEvent(new Event("input"));
+  assert.ok(host.find("Check codex"));
+  assert.equal(host.find("Reference in Friday checks"), undefined);
+  original.click();
+  assert.equal(draft, undefined);
+  host.find("Check codex").click();
+  assert.match(host.textContent, /Open a Codex chat/);
+  assert.equal(host.find("Reference memory"), undefined);
+  host.find("View Claude memories").click();
+  assert.ok(host.find("D:/App"));
+  await Promise.resolve();
+  assert.equal(host.find("input").value, "Check");
+  assert.ok(host.find("Check claude"));
+  assert.equal(host.find("Check codex"), undefined);
+  assert.equal(host.find("Reference memory"), undefined);
+  host.find("Reference in Friday checks").click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(draft, /Check claude/);
+  host.find("View Codex memories").click();
+  await Promise.resolve();
+  assert.equal(host.find("input").value, "Check");
+  assert.ok(host.find("Check codex"));
+  host.find("Back to recent memories").click();
+  assert.equal(host.find("Updated")["aria-pressed"], "true");
+});
+
+test("rapid memory switches cancel stale scans, leave a single listener and reset on chat or account change", async (t) => {
+  const { host, ctx, show, panels, storage, api } = memoryDock(t);
+  ctx.thread.provider = "codex";
+  const requests = [];
+  api.memories = (signal, target) => new Promise(done => requests.push({ signal, target, done }));
+  show("memory");
+  host.find("View Claude memories").click();
+  host.find("View Codex memories").click();
+  assert.deepEqual(requests.map(r => r.target.thread.provider), ["codex", "claude", "codex"]);
+  assert.deepEqual(requests.map(r => r.signal.aborted), [true, true, false]);
+  requests[2].done(sources);
+  await Promise.resolve();
+  const count = storage.size;
+  requests[1].done([{ ...sources[0], entries: [entry("stale", 1000)] }]);
+  requests[0].done([]);
+  await Promise.resolve();
+  assert.equal(storage.size, count);
+  assert.ok(host.find("Test guide"));
+  assert.equal(host.find("Test stale"), undefined);
+  host.find("View Claude memories").click();
+  panels.suspend();
+  ctx.thread.id = "another";
+  show("memory");
+  assert.ok(requests[3].signal.aborted);
+  assert.equal(requests[4].target.thread.provider, "codex");
+  host.find("View Claude memories").click();
+  const other = api.alternateMemory;
+  api.alternateMemory = current => ({ ...other(current), memoryAccount: "new account" });
+  requests[5].done(sources);
+  await Promise.resolve();
+  assert.equal(host.find("Test guide"), undefined);
+  show("memory");
+  assert.equal(requests[6].target.thread.provider, "codex");
+  assert.equal(getEventListeners(window, "focus").length, 1);
+  assert.equal(getEventListeners(window, "storage").length, 1);
+  assert.equal(getEventListeners(document, "visibilitychange").length, 1);
+  requests[6].done(sources);
+  await Promise.resolve();
+});
+
+test("memory refresh, unread badges, mark all and Undo are scoped to the visible provider", async (t) => {
+  const { api, ctx, show, panels, host } = memoryDock(t);
+  let undo;
+  const data = [{ ...sources[0], entries: [] }];
+  api.memories = async () => data;
+  api.undoNotice = (_, restore) => { undo = restore; };
+  api.popup = async (_, trigger, agent, items) => {
+    assert.equal(items[0].label, "Mark all Codex memories as read");
+    items[0].run();
+  };
+  show("memory");
+  await Promise.resolve();
+  host.find("View Codex memories").click();
+  await Promise.resolve();
+  data[0].entries.push(entry("incoming", 3500));
+  host.find("Refresh Memory").click();
+  await Promise.resolve();
+  assert.equal(panels.observe(ctx), "new");
+  await panels.memoryMenu(new Event("contextmenu"), host);
+  assert.equal(panels.observe(ctx), false);
+  host.find("View Claude memories").click();
+  await Promise.resolve();
+  assert.equal(panels.observe(ctx), "new");
+  host.find("Test incoming").click();
+  assert.equal(panels.observe(ctx), false);
+  undo();
+  assert.equal(panels.observe(ctx), false);
+  host.find("View Codex memories").click();
+  await Promise.resolve();
+  assert.equal(panels.observe(ctx), "new");
+});
+
+test("an unavailable alternative leaves the original memory usable and a newly enabled provider is selectable", async (t) => {
+  const { api, host, show } = memoryDock(t);
+  const alternate = api.alternateMemory;
+  api.alternateMemory = () => null;
+  api.locale = () => "zh";
+  show("memory");
+  await Promise.resolve();
+  assert.equal(host.find("mta-p-provider").disabled, true);
+  assert.ok(host.find("Test guide"));
+  api.alternateMemory = alternate;
+  show("memory");
+  host.find("查看 Codex 记忆").click();
+  await Promise.resolve();
+  assert.equal(host.find("查看 Claude 记忆").textContent, "Codex");
+  assert.match(host.textContent, /按项目分组/);
+});
+
 test("an active agent observes memory in the background, sharing a scan across tabs and chats", async (t) => {
   const { api, ctx, host, panels, show } = dock(t);
   t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 1800000000000 });

@@ -557,8 +557,21 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
       (m) => typeof m.text === "string"
     );
   }
-  async function memories(signal) {
-    const ctx = current();
+  // The panel may browse a different provider. Keep the real chat, composer
+  // and MCP binding untouched, and never guess between custom accounts.
+  function alternateMemory(ctx) {
+    const active = ctx?.thread?.provider;
+    if (active !== "claude" && active !== "codex") return null;
+    const provider = active === "claude" ? "codex" : "claude";
+    const catalog = providers();
+    const candidates = catalog.filter(p => p.enabled && providerOf(p.instanceId, catalog) === provider);
+    const standard = provider === "claude" ? "claudeAgent" : "codex";
+    const target = candidates.length === 1 ? candidates[0] : candidates.find(p => p.instanceId === standard);
+    if (!target) return null;
+    const { instanceId } = target;
+    return { ...ctx, ...providerScope(instanceId), thread: { ...ctx.thread, provider, instanceId } };
+  }
+  async function memories(signal, ctx = current()) {
     if (!ctx) return [];
     const a = ctx.agent;
     const sources = [{ name: a.name, path: a.path }, ...a.folders];
@@ -612,6 +625,7 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
     edit,
     reference,
     messages,
+    alternateMemory,
     memories,
     toast,
     get platform() {

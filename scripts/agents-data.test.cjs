@@ -650,6 +650,49 @@ test("memory discovery ignores other instances and never guesses a redacted or m
   assert.equal(memoryHome("codex", { config: { homePath: "/tmp/../account" } }), null);
 });
 
+test("browsing the other native memory uses its instance, account and folder without changing chat", async (t) => {
+  const { api, state, catalog, register, composer } = fixture(t);
+  await register();
+  catalog.settings.providerInstances = {
+    work: { config: { homePath: "C:\\demo\\Codex Work" } },
+    claudeAgent: { config: { homePath: "D:\\Claude Work" } },
+  };
+  const chat = api.current(), sticky = composer.stickyActiveProvider;
+  const alt = api.alternateMemory(chat);
+  assert.equal(alt.thread.provider, "codex");
+  assert.equal(alt.thread.instanceId, "work");
+  assert.notEqual(alt.memoryAccount, chat.memoryAccount);
+  await api.memories(undefined, alt);
+  assert.equal(state.readOptions.home, "~/Codex Work");
+  assert.equal(state.readOptions.provider, "codex");
+  assert.equal(api.alternateMemory(alt).memoryBase, "D:/Claude Work");
+  assert.equal(chat.thread.provider, "claude");
+  assert.deepEqual(api.current().thread, chat.thread);
+  assert.equal(composer.stickyActiveProvider, sticky);
+  await api.memories();
+  assert.equal(state.readOptions.home, "D:/Claude Work");
+  catalog.settings.providerInstances.work.config = { setupMode: "managed" };
+  state.readOptions = null;
+  const rows = await api.memories(undefined, api.alternateMemory(chat));
+  assert.ok(rows[0].error);
+  assert.equal(state.readOptions, null);
+});
+
+test("the alternate provider must be enabled and unambiguous", async (t) => {
+  const { api, register } = fixture(t);
+  await register();
+  const chat = api.current();
+  const saved = providers.slice();
+  t.after(() => providers.splice(0, providers.length, ...saved));
+  providers[0] = { ...providers[0], enabled: false };
+  assert.equal(api.alternateMemory(chat), null);
+  providers[0] = saved[0];
+  providers.push({ ...providers[0], instanceId: "other" });
+  assert.equal(api.alternateMemory(chat), null);
+  providers.push({ ...providers[0], instanceId: "codex" });
+  assert.equal(api.alternateMemory(chat).thread.instanceId, "codex");
+});
+
 test("switching profiles or memory directories on the same provider changes the read scope", async (t) => {
   const { api, catalog, register } = fixture(t);
   await register();

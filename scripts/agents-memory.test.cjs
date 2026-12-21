@@ -387,12 +387,12 @@ test("Claude project-folder collisions never merge memories across sources", asy
   assert.ok(rows.every((row) => !row.entries.length && row.error));
 });
 
-test("bound parallel reads and signal when the per-source limit is reached", async () => {
+test("read up to 256 Claude notes per source with bounded concurrency and flag only overflow", async () => {
   let running = 0, peak = 0;
   const rows = await readMemories({
     provider: "claude", sources,
-    listEntries: async () => ({
-      entries: Array.from({ length: 129 }, (_, i) => ({ path: i + ".md", kind: "file" })),
+    listEntries: async ({ cwd }) => ({
+      entries: Array.from({ length: cwd.includes("Shipping") ? 256 : 257 }, (_, i) => ({ path: i + ".md", kind: "file" })),
     }),
     readFile: async () => {
       running++;
@@ -402,6 +402,8 @@ test("bound parallel reads and signal when the per-source limit is reached", asy
       return file("Check the mailbox.");
     },
   });
-  assert.ok(rows.every((row) => row.entries.length === 128 && row.error));
+  assert.deepEqual(rows.map(row => row.entries.length), [256, 256]);
+  assert.ok(!rows[0].error);
+  assert.match(rows[1].error, /incomplete/);
   assert.equal(peak, 4);
 });

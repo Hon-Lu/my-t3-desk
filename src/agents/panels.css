@@ -110,7 +110,10 @@
   }
   .mta-p-head b { color: var(--p-fg); }
   .mta-p-head > .mta-p-tool:first-child { margin-left: -5px; }
-  .mta-p-agent, .mta-p-provider { font-size: 12px; max-width: 40%; padding-inline: 2px; }
+  .mta-p-agent { font-size: 12px; max-width: 40%; padding-inline: 2px; }
+  button.mta-p-provider { flex: none; gap: 4px; padding-inline: 5px; }
+  button.mta-p-provider svg { width: 13px; height: 13px; }
+  button.mta-p-provider[data-browsing] { color: var(--p-link); }
   .mta-p-help { flex: none; max-height: 35%; overflow: auto; padding: 8px 16px; border-bottom: 1px solid var(--p-edge); }
   .mta-p-trial > .mta-p-note { margin: 2px 0 10px; }
   .mta-p-trial-row { padding: 10px 0; border-top: 1px solid var(--p-edge); }

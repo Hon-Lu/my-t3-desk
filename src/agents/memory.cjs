@@ -22,7 +22,7 @@ function memoryFolders(root, tracked, excluded = []) {
 
 // Kept self-contained so the build can embed it in T3's existing frontend bundle.
 // No persistent store, shell, provider calls or writes. Never treat a memory as a command.
-async function readMemories({ provider, sources, excludedFolders = [], home, readFile, listEntries, signal, codexVersion, maxClaudeNotes = 128 }) {
+async function readMemories({ provider, sources, excludedFolders = [], home, readFile, listEntries, signal, codexVersion, maxClaudeNotes = 256 }) {
   const rows = sources.map(({ name, path }) => ({ name, path, entries: [] }));
   if (!rows.length) return rows;
   const unavailable = "Could not read native memory.";
