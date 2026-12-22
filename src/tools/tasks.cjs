@@ -39,8 +39,8 @@ function taskService(session) {
     const { task } = event;
     const delivered = !!reply;
     if (reply) {
+      // A linked delivery can still need a decision. Keep the receipt's intent.
       task.versions.push(reply);
-      task.state = "active";
       delete task.manualLink;
     }
     recordRun(task, existing, runId, delivered);
@@ -65,7 +65,7 @@ function taskService(session) {
   // Only an unresolved delivery can require a lookup in its original run.
   function maintain() {
     const { tasks } = store.select({ thread: session.thread });
-    const candidates = tasks.filter(t => t.manualLink && t.state !== "ask" && t.runId);
+    const candidates = tasks.filter(t => t.manualLink && t.runId);
     if (!candidates.length || read(pending).length) return;
     for (const prior of candidates) {
       const reply = session.retryDelivery(prior);
@@ -94,10 +94,7 @@ function taskService(session) {
           // A late delivery must never reopen a task the user has closed.
           if (existing?.state !== "done" && (existing?.updatedAt ?? null) === event.before) {
             const reply = result.reply && !linked(result.reply) ? result.reply : null;
-            if (result.manual || (result.reply && !reply)) {
-              if (existing) event.task.state = existing.state;
-              event.task.manualLink = true;
-            }
+            if (result.manual || (result.reply && !reply)) event.task.manualLink = true;
             publish(event, existing, item.runId, reply);
           }
         }
@@ -112,25 +109,32 @@ function taskService(session) {
     const { total, tasks } = store.select({ id: input.id, query: input.query, offset: input.offset,
       thread: input.scope === "agent" ? undefined : session.thread,
       mode: input.archived ? "archived" : input.accepted ? "accepted" : "open" });
-    return { total, tasks: tasks.map(t => ({
-      id: t.id, title: t.title, state: storedState(t),
-      revision: t.updatedAt,
-      versions: t.versions.length, ...(t.note && { note: !input.id && t.note.length > 140 ? t.note.slice(0, 139) + "…" : t.note }), ...(t.manualLink && { needsLink: true }),
-      ...(t.threadId !== session.thread && { otherChat: t.threadTitle.slice(0, 100) || true }),
-    })) };
+    const clipped = task => !input.id && task.note?.length > 140;
+    const complete = !input.id && !input.accepted && !input.archived && input.scope !== "agent" &&
+      tasks.length > 0 && tasks.length === total && !tasks.some(clipped);
+    return { total, ...(complete && { next: "Full details shown. Reuse id + revision without another task_list." }),
+      tasks: tasks.map(t => ({
+        id: t.id, title: t.title, state: storedState(t), revision: t.updatedAt, versions: t.versions.length,
+        ...(t.note && { note: clipped(t) ? t.note.slice(0, 139) + "…" : t.note }),
+        ...(t.manualLink && { needsLink: true }),
+        ...(t.threadId !== session.thread && { otherChat: t.threadTitle.slice(0, 100) || true }),
+      })) };
   }
   function update(input, { run, active }) {
     reconcile();
     const title = input.title?.trim();
-    if (input.state === "decision" && !input.question?.trim())
+    const question = input.question?.trim();
+    if (input.state === "decision" && !question)
       reject("A decision requires a specific question. Use active with a note for a pending test or external wait.");
-    if (input.question && input.state !== "decision") reject("Use question only for a decision.");
-    const note = (input.question || input.note)?.trim();
+    if (question && input.state === "active") reject("Use question with decision or deliver.");
+    const state = question ? "ask" : "active";
+    const note = question || input.note?.trim();
     const match = task => input.id ? task.id === input.id : task.title === title;
     const inflight = read(pending).find(p => match(p.event.task));
     if (inflight) {
-      if (inflight.runId === run.id && inflight.state === input.state && inflight.event.task.note === note)
-        return { id: inflight.event.id, pending: true };
+      const pendingTask = inflight.event.task;
+      if (inflight.runId === run.id && inflight.state === input.state && pendingTask.state === state && pendingTask.note === note)
+        return { id: pendingTask.id, revision: pendingTask.updatedAt, pending: true };
       reject("This change is awaiting the original T3 reply. Check task_list before continuing.");
     }
     if (!input.id && !title) reject("Give the new task a short title.");
@@ -139,7 +143,6 @@ function taskService(session) {
     if (own.length > 1 || (input.id && !own.length)) reject("No unique task in this chat. Use task_list.");
     const prior = own[0];
     if (prior?.state === "done") reject("This task is closed. Start a new task for additional work.");
-    const state = input.state === "decision" ? "ask" : "active";
     if (prior && input.state !== "deliver" && prior.state === state && prior.note === note &&
         (prior.runId === run.id || !input.id || prior.updatedAt !== input.revision))
       return { id: prior.id, revision: prior.updatedAt, unchanged: true };
