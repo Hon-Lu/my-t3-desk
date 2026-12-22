@@ -197,11 +197,97 @@ function fixture(t) {
     avatar: 1,
   };
   return {
-    ...{ api, input, ui, catalog, composer, connect },
+    ...{ api, input, ui, catalog, composer, connect, registry },
     state,
     register: (data = {}) => api.save({ ...input, ...data }),
   };
 }
+
+test("native memory writes only signal completed edits in the watched run and provider", (t) => {
+  const { registry, api } = fixture(t);
+  let signal, items = [], refreshes = 0;
+  const keys = [];
+  const get = registry.get;
+  registry.get = atom => atom === "thread" ? { projection: { turnItems: items } } : get(atom);
+  registry.subscribe = (atom, fn) => {
+    assert.equal(atom, "thread");
+    signal = fn;
+    return () => { signal = null; };
+  };
+  const listen = provider => api.watchMemoryWrites(
+    { id: "chat", provider, latestRun: { runId: "current" } }, paths => { keys.push(...paths); refreshes++; });
+  const note = { type: "file_change", status: "completed", runId: "current", id: "write",
+    fileName: "C:\\Work\\.claude\\projects\\D--Home\\memory\\note.md" };
+  const patch = { ...note, id: "patch", fileName: "README.md",
+    changes: [{ path: "/custom/memories_v2/extensions/ad_hoc/notes/test.md" }] };
+  const stop = listen("claude");
+  items = [patch, { ...note, status: "running" }, { ...note, id: "old", runId: "before" },
+    { ...note, id: "error", status: "failed" }, { ...note, id: "repo", fileName: "D:/Home/MEMORY.md" }];
+  signal();
+  assert.equal(refreshes, 0);
+  items = [...items, note];
+  signal();
+  items = [...items, { type: "assistant_message", text: note.fileName }];
+  signal();
+  assert.equal(refreshes, 1);
+  assert.deepEqual(keys, ["projects/d--home/memory/note.md"]);
+  stop();
+  assert.equal(signal, null);
+
+  items = [];
+  const detach = listen("codex");
+  items = [note];
+  signal();
+  assert.equal(refreshes, 1);
+  items = [...items, patch];
+  signal();
+  items = [...items, { ...note, id: "index", fileName: "~/.codex/memories/MEMORY.md" }];
+  signal();
+  assert.equal(refreshes, 3);
+  detach();
+});
+
+test("Claude refreshes reuse only listed notes and honor file changes across path aliases", async t => {
+  const { api, state, register } = fixture(t);
+  const { readMemories } = require("../src/agents/memory.cjs");
+  await register();
+  const chat = api.current(), dir = "~/.claude/projects/C--app/memory/";
+  const files = new Map([["one.md", "One"], ["two.md", "Two"], ["three.md", "Three"]]);
+  const reads = [];
+  async function read(probe) {
+    await api.memories(undefined, chat, probe);
+    return readMemories({
+      ...state.readOptions,
+      listEntries: async () => ({ entries: [...files.keys()].map(path => ({ path, kind: "file" })) }),
+      readFile: async ({ relativePath }) => {
+        assert.ok(relativePath.startsWith(dir));
+        const name = relativePath.slice(dir.length);
+        reads.push(name);
+        return { contents: files.get(name) };
+      },
+    });
+  }
+  const original = await read();
+  assert.equal(reads.length, 3);
+  assert.equal(original[0].entries.find(e => e.body === "One").sourceLength, 3);
+  reads.length = 0;
+  const quiet = await read({ previous: original, changed: new Set() });
+  assert.equal(reads.length, 0);
+  assert.deepEqual(quiet, original);
+
+  files.set("one.md", "Changed");
+  files.delete("two.md");
+  files.set("four.md", "New");
+  const changed = new Set(["projects/c--app/memory/one.md", "projects/c--app/memory/unlisted.md"]);
+  const next = await read({ previous: quiet, changed });
+  assert.deepEqual(reads.sort(), ["four.md", "one.md"]);
+  assert.deepEqual(next[0].entries.map(e => e.body).sort(), ["Changed", "New", "Three"]);
+  files.set("three.md", "Silent edit");
+  reads.length = 0;
+  const manual = await read();
+  assert.equal(reads.length, 3);
+  assert.ok(manual[0].entries.some(e => e.body === "Silent edit"));
+});
 
 test("T3 catalogs select only English or Simplified Chinese and keep external text intact", () => {
   for (const tag of ["zh", "zh-CN", "zh-Hans", "zh-Hans-SG"]) assert.equal(language(tag), "zh");

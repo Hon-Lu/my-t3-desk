@@ -683,6 +683,8 @@ function trackingPreview(rows, messages, tasks, t, relative) {
 
 const providers = { codex: "Codex", claude: "Claude" };
 const recentMemoryLimit = 5;
+const memoryFullMinMs = 20000;
+const memoryReadGapMs = 2000;
 
 function createPanels(api) {
   const { historyLimit } = api.taskRules || require("./journal.cjs");
@@ -694,6 +696,8 @@ function createPanels(api) {
   let taskUnread = new Set();
   const activity = api.taskActivity;
   const trial = api.taskTrial;
+
+  const foreground = () => !document.hidden && document.visibilityState !== "hidden" && document.hasFocus?.() !== false;
 
   function observeTasks(ctx) {
     const items = ctx ? model.tasks(ctx) : [];
@@ -755,19 +759,82 @@ function createPanels(api) {
     mounted?.receive?.(feed);
   }
 
-  async function scan(force = false) {
+  // A note and its index can change together. Keep one trailing read even
+  // when another scan is in flight or the window is hidden.
+  function invalidate(current, keys = []) {
+    if (current !== feed) return;
+    for (const key of keys) current.writes.add(key);
+    current.dirty = true;
+    if (current.loading || current.pending || document.visibilityState === "hidden") return;
+    const delay = Math.max(750, (current.nextRead ?? 0) - Date.now());
+    current.pending = setTimeout(() => {
+      current.pending = null;
+      if (current === feed && current.dirty) scan("auto");
+    }, delay);
+  }
+
+  function observeMemory(ctx, target) {
+    const current = feed;
+    const matches = chat => chat.provider === target.thread.provider && chat.instanceId === target.thread.instanceId;
+    // Shells cover background chats too, including providers that don't emit
+    // file changes. An existing completed run on first load is just a baseline.
+    const settled = new Set();
+    for (const chat of ctx.threads ?? [ctx.thread]) {
+      const run = chat.latestRun;
+      if (!run?.runId || !matches(chat) ||
+          !["completed", "interrupted", "failed", "cancelled"].includes(run.status)) continue;
+      settled.add(run.runId);
+      if (current.settled && !current.settled.has(run.runId)) {
+        current.needsFull = true;
+        invalidate(current);
+      }
+    }
+    current.settled = settled;
+
+    const { thread } = ctx;
+    const active = matches(thread) && thread.latestRun?.status === "running" && thread.latestRun.runId;
+    if (current.active === active) return;
+    current.unwatch?.();
+    current.active = active;
+    current.unwatch = active ? api.watchMemoryWrites?.(thread, keys => invalidate(current, keys)) : null;
+  }
+
+  async function scan(reason = "open") {
     const current = feed;
     if (!current || current.loading || document.visibilityState === "hidden") return;
-    if (!force && current.at && Date.now() - current.at < 10000) return;
+    const now = Date.now(), force = reason === "manual";
+    // A recent directory check must not postpone a due full read.
+    const recent = reason === "auto" && current.index && !current.error && now - current.fullAt < memoryFullMinMs;
+    if (!force && !current.dirty && now - (recent ? current.at : current.fullAt) < memoryReadGapMs) return;
     const target = memoryContext(api.current());
     const valid = () => current === feed && current.id === memoryScope(memoryContext(api.current()));
     if (current.id !== memoryScope(target)) return;
+    clearTimeout(current.pending);
+    current.pending = null;
+    if (current.dirty) current.nextRead = now + memoryReadGapMs;
+    current.dirty = false;
+    const changed = current.writes;
+    current.writes = new Set();
+
+    // A completed run isn't proof of a write. Between full reads we can
+    // list Claude's folders cheaply. Codex has one consolidated index, so
+    // only a real write justifies reading it again inside the window.
+    const probe = recent && current.sources ? { previous: current.sources, changed } : undefined;
+    if (recent && !probe && !changed.size) return;
+    if (!probe) current.needsFull = false;
     current.loading = true;
     if (force) mounted?.receive?.(current);
+    let unchanged = false;
     try {
-      const sources = await api.memories(current.controller.signal, target);
+      const sources = await api.memories(current.controller.signal, target, probe);
       if (!valid()) return;
-      current.index = model.memoryIndex(target, sources);
+      if (!probe) {
+        current.fullAt = now;
+        current.idleTicks = 0;
+      }
+      unchanged = !!probe && sources === probe.previous;
+      if (!unchanged) current.index = model.memoryIndex(target, sources);
+      if (target.thread.provider === "claude") current.sources = sources;
       current.error = "";
     } catch (e) {
       if (valid()) current.error = e?.message || true;
@@ -775,8 +842,9 @@ function createPanels(api) {
       current.loading = false;
       if (valid()) {
         current.at = Date.now();
+        if (current.dirty) invalidate(current);
         notifyReadChange();
-        mounted?.receive?.(current);
+        mounted?.receive?.(current, undefined, unchanged);
       }
     }
   }
@@ -786,30 +854,41 @@ function createPanels(api) {
     const target = memoryContext(ctx);
     if (target === ctx) memoryChoice = null;
     const id = memoryScope(target);
-    if (feed?.id === id) return feed?.unread ?? false;
+    if (feed?.id === id) {
+      if (feed) observeMemory(ctx, target);
+      return feed?.unread ?? false;
+    }
     feed?.stop();
     feed = null;
     if (!id) return false;
     const controller = new AbortController();
-    const poll = () => scan();
+    const poll = () => scan(mounted?.kind === "memory" ? "open" : "auto");
     const stored = (event) => {
       const key = feed?.index?.cacheKey;
       if (key && event.key?.endsWith(key)) syncReceipts(key);
     };
-    const timer = setInterval(poll, 60000);
+    // Listings can't reveal silent edits. Only a full read restarts the
+    // four-tick idle deadline, including reads triggered between ticks.
+    const timer = setInterval(() => {
+      const due = feed.needsFull && Date.now() - feed.fullAt >= memoryFullMinMs;
+      if (++feed.idleTicks >= 4 || due || (mounted?.kind === "memory" && foreground())) scan("auto");
+    }, 15000);
     window.addEventListener("focus", poll);
     document.addEventListener("visibilitychange", poll);
     window.addEventListener("storage", stored);
     feed = {
-      id, controller, unread: false,
+      id, controller, unread: false, writes: new Set(), idleTicks: 0,
       stop() {
         controller.abort();
+        this.unwatch?.();
+        clearTimeout(this.pending);
         clearInterval(timer);
         window.removeEventListener("focus", poll);
         document.removeEventListener("visibilitychange", poll);
         window.removeEventListener("storage", stored);
       },
     };
+    observeMemory(ctx, target);
     poll();
     return false;
   }
@@ -931,7 +1010,6 @@ function createPanels(api) {
 
     // Translate in place without restarting the source reader or replacing
     // the selected task, unsaved task title, version target or search query.
-    const foreground = () => !document.hidden && document.visibilityState !== "hidden" && document.hasFocus?.() !== false;
     function taskSnapshot() {
       const reply = category === "done" && !selected && !tracking ? null : model.latest(ctx.thread.id);
       return JSON.stringify([reply?.id, reply?.text?.length, api.taskHistory?.version(ctx),
@@ -1223,8 +1301,8 @@ function createPanels(api) {
       else if (restoring && replyObserver) afterMeasure = restoreTop;
     }
 
-    function receive(next, top) {
-      if (!current() || next !== feed) return;
+    function receive(next, top, unchanged = false) {
+      if (!current() || next !== feed || (unchanged && !loading && memory === next.index)) return;
       const old = selected && memory?.rows.find((r) => r.id === selected);
       memory = next?.index;
       error = next?.error || "";
@@ -1248,7 +1326,7 @@ function createPanels(api) {
 
     async function load(quiet, top) {
       if (!current() || loading || kind === "tasks") return;
-      if (kind === "memory") return scan(true);
+      if (kind === "memory") return scan("manual");
       loading = true;
       if (!quiet) {
         error = "";

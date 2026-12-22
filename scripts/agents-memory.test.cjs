@@ -387,6 +387,21 @@ test("Claude project-folder collisions never merge memories across sources", asy
   assert.ok(rows.every((row) => !row.entries.length && row.error));
 });
 
+test("a Claude directory check still counts reused front matter against the shared read budget", async () => {
+  const root = "~/.claude/projects/C--Work-Shipping/memory/";
+  const path = root + "large.md";
+  const existing = { path, id: path, title: "Title", body: "Small body", sourceLength: 4 * 1024 * 1024 - 2 };
+  const reads = [];
+  const [row] = await readMemories({
+    provider: "claude", sources: sources.slice(0, 1), reusableNotes: new Map([[path, existing]]),
+    listEntries: async () => ({ entries: ["large.md", "new.md"].map(path => ({ path, kind: "file" })) }),
+    readFile: async ({ relativePath }) => { reads.push(relativePath); return file("Too large"); },
+  });
+  assert.deepEqual(reads, [root + "new.md"]);
+  assert.deepEqual(row.entries, [existing]);
+  assert.match(row.error, /incomplete/);
+});
+
 test("read up to 256 Claude notes per source with bounded concurrency and flag only overflow", async () => {
   let running = 0, peak = 0;
   const rows = await readMemories({
