@@ -1028,6 +1028,33 @@ test("a Working card can return to the same chat without a reference and stays u
   assert.deepEqual(actions, ["Chat unavailable", "chat"]);
 });
 
+for (const manual of [false, true]) {
+  test("a delivery and a pending question coexist until dismissed" + (manual ? " after manual linking" : ""), t => {
+    const { ctx, messages, model, show, host, api } = dock(t);
+    const reply = { ...first, runId: "demo" };
+    messages.push(reply);
+    const card = model.change(ctx, { ...input, state: "ask" }, "create", manual ? null : reply);
+    card.note = "Which edition should ship?";
+    if (manual) card.manualLink = true;
+    api.store(JSON.stringify(["tasks-v1", ctx.environmentId, ctx.agent.id]), [card]);
+    show("tasks");
+    assert.match(host.textContent, /Needs you.*Which edition/);
+    host.find(input.title).click();
+    if (manual) {
+      host.find("Choose reply…").click();
+      host.find(first.text).click();
+      assert.doesNotMatch(host.textContent, /note will be cleared/);
+      host.find("Add v1").click();
+    }
+    assert.match(host.textContent, /Question.*Which edition.*First response/);
+    assert(!host.find("Accept task…"));
+    host.find("Dismiss request").click();
+    assert(host.find("Accept task…"));
+    assert.deepEqual(model.tasks(ctx)[0].versions.map(v => v.id), [reply.id]);
+    assert.equal(model.phase(model.tasks(ctx)[0]), "replied");
+  });
+}
+
 test("Inbox prioritizes requests, lets both replies close directly, and still requires confirmation", t => {
   const { ctx, messages, model, show, host, api } = dock(t);
   messages.push(first, second);

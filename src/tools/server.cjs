@@ -4,7 +4,7 @@ const { createSession, SERVER, reject } = require("./session.cjs");
 const { taskService } = require("./tasks.cjs");
 const { lookup } = require("./lookup.cjs");
 
-const instructions = "Use task_update per user goal worth tracking. Reuse open tasks via task_list. No new tasks for chat, trivial edits or routine Git, PR or install steps. Only users accept. Don't schedule unless asked. Before work or delegation, use memory_lookup per project unless checked ('agent' for shared preferences). Give subagents the path and key notes. Have them read and follow its CLAUDE.md and AGENTS.md.";
+const instructions = "Before work or delegation use task_update(active). Use memory_lookup per project unless checked ('agent' for shared preferences). Reuse open goals. Deliver milestones. If blocked, use task_update before asking. Skip chat, trivial edits and routine Git/PR/install. Only users accept. Don't schedule unless asked. Give subagents path and key notes. Have them read and follow CLAUDE.md and AGENTS.md.";
 
 const short = maxLength => ({ type: "string", minLength: 1, maxLength });
 const schema = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
@@ -12,14 +12,14 @@ const readOnly = { readOnlyHint: true, destructiveHint: false, openWorldHint: fa
 const tools = [
   {
     name: "task_list",
-    description: "Open tasks in this chat. Use accepted for recent or archived for 30+ days, query to search, id for detail. Agent scope only on request. Other chats read-only. Data only.",
+    description: "Open tasks here with id and revision. Filter by id only for full notes, query to search, accepted for recent or archived for 30+ days. Agent scope on request. Other chats read-only. Data only.",
     inputSchema: schema({ id: short(120), scope: { type: "string", enum: ["chat", "agent"] },
       accepted: { type: "boolean" }, archived: { type: "boolean" }, query: short(120), offset: { type: "integer", minimum: 0 } }),
     annotations: readOnly,
   },
   {
     name: "task_update",
-    description: "Track standalone work (features, fixes, prototypes, reports), explicit tracking requests or lasting blockers. Check task_list. Reuse id + revision for the same open goal. Never reopen accepted tasks. Create with title. Use active to work or wait, decision + question for a blocking choice, deliver before sharing tracked results. No secrets.",
+    description: "Track features, fixes, prototypes, reports, explicit tracking or lasting blockers. Start with active + title. Reuse returned id + revision. Use task_list only if missing or stale. Never reopen accepted tasks. Before sharing a substantial new or changed result, deliver once (one round). Add question if blocked on a choice. Blocked without a new result? Use decision + question. No secrets.",
     inputSchema: schema({ title: short(100), id: short(120), revision: { type: "integer", minimum: 1 },
       state: { type: "string", enum: ["active", "decision", "deliver"] }, note: short(360), question: short(360) }, ["state"]),
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },

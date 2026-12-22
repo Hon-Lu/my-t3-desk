@@ -19,20 +19,27 @@ function put(file, data) {
 }
 
 // Synthetic projections, never a connection to the running desktop instance.
-function demo(t, provider = "codex") {
+function demo(t, provider = "codex", { builtin = false } = {}) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mta-test-")));
   const data = path.join(home, "userdata");
   const agent = "demo", environment = "local", project = "p", thread = "t";
-  const base = path.join(home, "workspace"), peer = path.join(home, "peer"), native = path.join(home, provider);
-  const instance = provider + "-profile";
+  const base = path.join(home, "workspace"), peer = path.join(home, "peer"), native = path.join(home, builtin ? "." + provider : provider);
+  const driver = provider === "codex" ? "codex" : "claudeAgent";
+  const instance = builtin ? driver : provider + "-profile";
+  if (builtin) {
+    t.mock.method(os, "homedir", () => home);
+    const key = provider === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME";
+    const original = process.env[key];
+    delete process.env[key];
+    t.after(() => { if (original !== undefined) process.env[key] = original; });
+  }
   const options = { home, agent, environment, project, thread };
   const root = path.join(base, ".my-t3-agents", environment, agent);
   const grant = { environment, agent, thread, project, root: base, provider, instance, home: native, account: "profile-a" };
-  const driver = provider === "codex" ? "codex" : "claudeAgent";
   const active = { title: "Demo", providerInstanceId: instance, toolOverrides: { mcpServers: { [SERVER]: true } } };
   const folders = [{ name: "Peer", path: peer }, { name: "Ignored", path: home, discovered: true }];
   const registration = path.join(root, "chats", "t.json");
-  const settings = { providerInstances: { [instance]: { driver, config: { homePath: native } } } };
+  const settings = builtin ? {} : { providerInstances: { [instance]: { driver, config: { homePath: native } } } };
   fs.mkdirSync(peer);
   fs.mkdirSync(native);
   put(registration, grant);
@@ -98,6 +105,41 @@ function demo(t, provider = "codex") {
 }
 
 for (const provider of ["codex", "claude"]) {
+  test(provider + " uses the returned revision to deliver one round and ask for a decision", t => {
+    const d = demo(t, provider);
+    const start = { title: "Preview", state: "active" };
+    const opened = d.update(start);
+    d.call(opened, start);
+    const { id, revision } = opened;
+    const mixed = { id, revision, state: "deliver", question: "Ship A or B?" };
+    const receipt = d.update(mixed);
+    d.call(receipt, mixed, 2);
+    assert.equal(d.service.reconcile(), true);
+    assert.deepEqual(d.cards()[0].versions, []);
+    assert.deepEqual(d.update(mixed), { id, revision: receipt.revision, pending: true });
+    assert.throws(() => d.update({ id, revision, state: "deliver", note: mixed.question }), /awaiting/);
+    d.answer("First milestone", 3);
+    d.turn("one", "completed");
+    taskService(d.session).reconcile();
+    const [card] = d.cards();
+    assert.equal(card.state, "ask");
+    assert.equal(card.note, mixed.question);
+    assert.deepEqual(card.runs.map(r => r.version), [1]);
+    assert.deepEqual(card.versions.map(v => v.id), ["message-one-3"]);
+    assert.equal(d.service.list({ id }).tasks[0].state, "decision");
+
+    d.turn("two");
+    assert.throws(() => d.update(mixed), /revision/);
+    const next = { id, revision: receipt.revision, state: "deliver", note: "Shipped A" };
+    d.call(d.update(next), next);
+    d.answer("New milestone");
+    d.turn("two", "completed");
+    const [updated] = d.service.list({ id }).tasks;
+    assert.equal(updated.state, "replied");
+    assert.equal(updated.note, next.note);
+    assert.equal(updated.versions, 2);
+  });
+
   test(provider + " publishes only a verified delivery and discards a late revision after task closure", async t => {
     const d = demo(t, provider);
     const args = { title: "Preview", state: "deliver" };
@@ -323,6 +365,34 @@ test("discovery resolves a previously unlinked continuation once, without replac
   assert.equal(d.service.list({}).tasks[0].state, "replied");
 });
 
+test("a manual delivery keeps its own question through retry without reviving a previous decision", t => {
+  for (const question of ["Choose an edition?", undefined]) {
+    const d = demo(t);
+    const first = { title: "Package", state: "decision", question: "Old question?" };
+    const prior = d.update(first);
+    d.call(prior, first);
+    d.turn("one", "completed");
+    d.turn("continued");
+    const mixed = { id: prior.id, revision: prior.revision, state: "deliver", question };
+    d.call(d.update(mixed), mixed);
+    d.answer("Draft");
+    d.answer("Final", 3);
+    d.turn("continued", "completed");
+    taskService({ ...d.session, verify: () => ({ manual: true }) }).reconcile();
+    const [pending] = d.cards();
+    assert.equal(pending.manualLink, true);
+    assert.equal(pending.state, question ? "ask" : "active");
+    assert.equal(pending.note, question);
+    d.service.maintain();
+    d.service.maintain();
+    const [linked] = d.service.list({}).tasks;
+    assert.equal(linked.needsLink, undefined);
+    assert.equal(linked.versions, 1);
+    assert.equal(linked.state, question ? "decision" : "replied");
+    assert.equal(linked.note, question);
+  }
+});
+
 test("an older unresolved delivery cannot override later edits, closure, pending work or a manual link", t => {
   for (const reason of ["changed", "accepted", "new work", "chosen", "ordinary"]) {
     const d = demo(t);
@@ -460,9 +530,34 @@ test("verified repeat assignments, main-only delivery and continued work stay on
   ]);
 });
 
+test("only complete open task rows can skip a detail lookup", t => {
+  const d = demo(t);
+  assert.equal(d.service.list({}).next, undefined);
+  const start = { title: "Build", state: "active", note: "x".repeat(140) };
+  d.call(d.update(start), start);
+  const page = d.service.list({});
+  assert.match(page.next, /id.*revision/);
+  const [{ id, revision }] = page.tasks;
+  assert.equal(d.service.list({ id }).next, undefined);
+  assert.equal(d.service.list({ scope: "agent" }).next, undefined);
+  const update = { id, revision, state: "active", note: "y".repeat(141) };
+  d.call(d.update(update), update, 2);
+  assert.equal(d.service.list({}).next, undefined);
+  assert.equal(d.service.list({ id }).tasks[0].note, update.note);
+  for (let i = 0; i < 8; i++) {
+    const other = { title: "Build " + i, state: "active" };
+    d.call(d.update(other), other, i + 3);
+  }
+  const partial = d.service.list({});
+  assert.equal(partial.total, 9);
+  assert.equal(partial.tasks.length, 8);
+  assert.equal(partial.next, undefined);
+});
+
 test("retries do not duplicate decisions, agent scope lists other chats read-only", t => {
   const d = demo(t);
   assert.throws(() => d.update({ title: "Missing", state: "decision" }), /decision/);
+  assert.throws(() => d.update({ title: "Bad", state: "active", question: "Approve?" }), /question/);
   const args = { title: "Color", state: "decision", question: "Blue or green?" };
   const change = d.update(args);
   d.call(change, args);
@@ -506,13 +601,15 @@ test("the protocol exposes exactly three tools, cannot accept, schedule, pass pa
 test("task guidance tracks user goals, reuses open cards and skips routine steps", () => {
   const { description } = tools.find(tool => tool.name === "task_update");
   assert.doesNotMatch(instructions + description, /multi-step/i);
-  assert.match(instructions, /task_update.*user goal.*worth tracking/);
-  assert.match(instructions, /Reuse open tasks.*task_list/);
-  assert.match(instructions, /No new tasks.*chat.*trivial edits.*routine Git.*PR.*install/);
+  assert.match(instructions, /before work or delegation.*task_update\(active\).*Reuse open goals.*milestones/i);
+  assert.match(instructions, /blocked.*task_update before asking/i);
+  assert.match(tools.find(tool => tool.name === "task_list").description, /id and revision.*full notes/);
+  assert.match(instructions, /Skip chat.*trivial edits.*routine Git.*PR.*install/);
   assert.match(description, /prototypes.*reports.*explicit tracking.*blockers/);
-  assert.match(description, /task_list.*id \+ revision.*same open goal.*title/);
+  assert.match(description, /active \+ title.*Reuse returned id \+ revision.*task_list only if missing or stale/);
   assert.match(description, /Never reopen accepted tasks/);
-  assert.match(description, /active.*wait.*decision \+ question.*deliver.*tracked result/);
+  assert.match(description, /Before sharing.*new or changed result.*deliver once.*one round/);
+  assert.match(description, /Add question if blocked.*Blocked without a new result.*decision \+ question/);
 });
 
 test("stdio exposes no instructions or tools to an unrelated client and handles discovery and a real list", async t => {
@@ -557,6 +654,74 @@ function memory(d, args) { return lookup(d.session, d.session.current(), args); 
 function index(source, titles) {
   return "# Task Group: Demo\napplies_to: cwd=" + source + "\n## User preferences\n" +
     titles.map(text => "- " + text).join("\n") + "\n";
+}
+
+for (const provider of ["claude", "codex"]) {
+  test(provider + " looks up a linked project's native memory through T3's implicit default instance", async t => {
+    const d = demo(t, provider, { builtin: true });
+    const file = path.join(d.data, "settings.json");
+    put(d.registration, { ...d.grant, home: "~/." + provider });
+    const args = { source: "Peer" };
+    if (provider === "claude") {
+      const dir = path.join(d.native, "projects", d.peer.replace(/[^a-z0-9]/gi, "-"), "memory");
+      put(path.join(dir, "release.md"), "# Test channel");
+    } else {
+      put(path.join(d.native, "memories", "MEMORY.md"), index(d.peer, ["Test channel"]));
+    }
+    d.call(null, args, 1, "root", "memory_lookup");
+    const { input, request } = startClient(d);
+    try {
+      await request("initialize", { protocolVersion: "2025-06-18",
+        clientInfo: { name: provider === "claude" ? "claude-code" : "codex-mcp-client" } });
+      for (const settings of [{}, { providerInstances: {} },
+        { providerInstances: { other: { driver: d.grant.instance, config: { homePath: d.peer } } } }]) {
+        put(file, settings);
+        const result = await request("tools/call", { name: "memory_lookup", arguments: args });
+        assert(!result.isError, result.content[0].text);
+        const data = JSON.parse(result.content[0].text);
+        assert.equal(data.provider, provider);
+        assert.deepEqual(data.entries.map(e => e.summary), ["Test channel"]);
+        assert.deepEqual(JSON.parse(fs.readFileSync(file)), settings);
+      }
+      fs.unlinkSync(file);
+      assert.equal((await memory(d, args)).entries[0].summary, "Test channel");
+      assert.equal(fs.existsSync(file), false);
+      assert.deepEqual((await memory(d, { source: "agent" })).entries, []);
+      if (provider === "claude") put(path.join(d.peer, ".claude", "settings.json"), { autoMemoryEnabled: false });
+      else put(path.join(d.native, "config.toml"), "[features]\nmemories = false\n");
+      await assert.rejects(memory(d, args), /off/);
+    } finally {
+      input.end();
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  });
+
+  test(provider + " never defaults a missing custom instance, disabled provider or unverified profile", async t => {
+    const d = demo(t, provider, { builtin: true });
+    const { instance: driver, project } = d.grant;
+    const file = path.join(d.data, "settings.json");
+    put(file, {});
+    for (const changes of [{ instance: "work" }, { home: d.peer }, { account: null }])
+      assert.throws(() => profile(d.session, { ...d.grant, ...changes }), /cannot be verified/);
+    for (const entry of [null, {}, { driver: "other" }, { driver, config: [] }, { driver, enabled: false },
+      { driver, config: { enabled: false } }, { driver, config: { homePath: d.peer } },
+      { driver, environment: [{ name: provider === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME", valueRedacted: true }] }]) {
+      put(file, { providerInstances: { [driver]: entry } });
+      await assert.rejects(memory(d, { source: "Peer" }), /cannot be verified|disabled/);
+    }
+    for (const settings of [null, [], { providerInstances: null }, { providerInstances: [] },
+      { projectSettingsOverrides: { [project]: { providerInstances: { [driver]: { enabled: false } } } } }]) {
+      put(file, settings);
+      await assert.rejects(memory(d, { source: "Peer" }), /cannot be verified|disabled/);
+    }
+    // T3 can enable a provider for one project. That does not enable native memory.
+    put(file, { providerInstances: { [driver]: { driver, enabled: false } },
+      projectSettingsOverrides: { [project]: { providerInstances: { [driver]: { enabled: true } } } } });
+    assert.deepEqual((await memory(d, { source: "Peer" })).entries, []);
+    if (provider === "claude") put(path.join(d.native, "settings.json"), { autoMemoryEnabled: false });
+    else put(path.join(d.native, "config.toml"), "[features]\nmemories = false\n");
+    await assert.rejects(memory(d, { source: "Peer" }), /off/);
+  });
 }
 
 for (const version of ["v1", "v2"]) {
@@ -640,8 +805,8 @@ test("Claude lookup also refuses a hidden sibling with the same native memory pa
 
 test("unknown accounts, ambiguous folder names, changed profiles and memory paths fail closed", async t => {
   const d = demo(t);
-  assert.throws(() => profile(d.session, { ...d.grant, account: null }), /off/);
-  assert.throws(() => profile(d.session, { ...d.grant, home: d.peer }), /off/);
+  assert.throws(() => profile(d.session, { ...d.grant, account: null }), /cannot be verified/);
+  assert.throws(() => profile(d.session, { ...d.grant, home: d.peer }), /cannot be verified/);
   d.db.prepare("UPDATE projection_projects SET tracked_folders_json=?")
     .run(JSON.stringify([...d.folders, { name: "PEER", path: d.base }]));
   await assert.rejects(memory(d, { source: "Peer" }), /exact/);
@@ -652,11 +817,11 @@ test("unknown accounts, ambiguous folder names, changed profiles and memory path
   config.launchArgs = "";
   config.shadowHomePath = d.peer;
   put(path.join(d.data, "settings.json"), d.settings);
-  await assert.rejects(memory(d, { source: "agent" }), /off/);
+  await assert.rejects(memory(d, { source: "agent" }), /cannot be verified/);
 });
 
 test("Claude resolves a linked worktree and reads only the requested note from the native project", async t => {
-  const d = demo(t, "claude");
+  const d = demo(t, "claude", { builtin: true });
   const main = path.join(d.options.home, "main");
   const admin = path.join(main, ".git", "worktrees", "peer");
   put(path.join(d.peer, ".git"), "gitdir: " + admin);
@@ -684,9 +849,9 @@ test("Claude resolves a linked worktree and reads only the requested note from t
   put(path.join(d.native, "settings.json"), { autoMemoryEnabled: false });
   await assert.rejects(memory(d, { source: "agent" }), /off/);
   put(path.join(d.native, "settings.json"), { autoMemoryDirectory: d.peer });
-  await assert.rejects(memory(d, { source: "Peer" }), /off/);
+  await assert.rejects(memory(d, { source: "Peer" }), /cannot be verified/);
   put(path.join(admin, "gitdir"), path.join(d.base, ".git"));
-  assert.throws(() => folderRoot(d.peer), /off/);
+  assert.throws(() => folderRoot(d.peer), /cannot be verified/);
 });
 
 test("Claude discovers the correct native scope even before the first note, without writing it", async t => {
@@ -773,11 +938,11 @@ test("memory details require the same live scope even when a lookup overlaps a l
   put(path.join(d.native, "memories", "MEMORY.md"), index(d.base, ["restricted"]));
   const reading = memory(d, { source: "agent" });
   put(d.registration, { ...d.grant, account: "another" });
-  await assert.rejects(reading, /off/);
+  await assert.rejects(reading, /cannot be verified/);
   put(d.registration, d.grant);
   const next = memory(d, { source: "agent" });
   d.db.exec("UPDATE projection_projects SET tracked_folders_json='[]'");
-  await assert.rejects(next, /off/);
+  await assert.rejects(next, /cannot be verified/);
 });
 
 test("a fresh provider context can resume a card without attaching compaction text or another provider's call", t => {

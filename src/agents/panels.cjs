@@ -390,11 +390,14 @@ function createPanelModel(api) {
       if (version.at && latestVersion?.at && version.at < latestVersion.at) {
         throw new Error(t("Choose a newer reply to update this task.", "请选择更新的回复来更新任务。"));
       }
-      if (action === "link") task.state = "active";
+      // Repairing a missing delivery link does not answer its question.
+      if (action === "link" && !(task.manualLink && task.state === "ask")) {
+        task.state = "active";
+        delete task.note;
+      }
       task.versions.push(version);
       delete task.deferredRun;
       delete task.manualLink;
-      delete task.note;
     } else if (action === "accept") {
       if (message) task.versions.push(versionOf(message));
       delete task.deferredRun;
@@ -1789,7 +1792,8 @@ function createPanels(api) {
             markdown(reply.text)),
           link(t("Choose another reply", "选择其他回复"), () => chooseVersion(task), "left"));
         const history = v ? t(" v" + v + " will stay in Previous versions.", " v" + v + " 将保留在历史版本中。") : "";
-        const cleared = task.note ? t(" The current task note will be cleared.", "当前任务备注将被清除。") : "";
+        const cleared = task.note && !(task.manualLink && task.state === "ask")
+          ? t(" The current task note will be cleared.", "当前任务备注将被清除。") : "";
         body.append(hint(t("This saves the reply and keeps the task open.", "保存此回复后，任务仍可继续。") + history + cleared));
         footer.append(action(t("Add v", "添加 v") + (v + 1), "plus", true, () => save(task, "link", verifiedReply(reply))));
       }

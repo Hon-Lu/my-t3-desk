@@ -7,32 +7,49 @@ const { createHash } = require("node:crypto");
 const { readMemories, referenceInput } = require("../agents/memory.cjs");
 const { key, reject } = require("./session.cjs");
 
-function text(file) {
-  if (!fs.existsSync(file)) return "";
+function text(file, missing = "") {
+  if (!fs.existsSync(file)) return missing;
   const info = fs.lstatSync(file);
   if (!info.isFile() || info.size > 4 * 1024 * 1024) reject("Unsupported memory file.");
   return fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
 }
 
-const disabled = () => reject("Native memory is off or its account or directory cannot be verified.");
+const disabled = () => reject("Native memory is off in this provider or project.");
+const unverified = () => reject("The native memory provider, account or directory cannot be verified.");
 function resolveHome(value) {
   if (value?.startsWith("~/") || value?.startsWith("~\\")) value = path.join(os.homedir(), value.slice(2));
-  if (!value || !path.isAbsolute(value)) disabled();
+  if (!value || !path.isAbsolute(value)) unverified();
   return path.resolve(value);
 }
 
+function providerInstance(session, grant) {
+  const settings = JSON.parse(text(path.join(session.data, "settings.json"), "{}"));
+  const record = value => value && typeof value === "object" && !Array.isArray(value);
+  if (!record(settings)) unverified();
+  const { providerInstances: instances = {}, projectSettingsOverrides } = settings;
+  if (!record(instances)) unverified();
+  const driver = grant.provider === "codex" ? "codex" : "claudeAgent";
+  // T3 supplies missing built-ins at runtime. Only the verified driver's own
+  // id can inherit that default. An explicit entry always takes precedence.
+  const instance = Object.hasOwn(instances, grant.instance) ? instances[grant.instance] :
+    grant.instance === driver ? { driver } : null;
+  if (instance?.driver !== driver || (instance.config !== undefined && !record(instance.config))) unverified();
+  const override = projectSettingsOverrides?.[grant.project]?.providerInstances?.[grant.instance]?.enabled;
+  const enabled = override ?? (instance.enabled !== false && instance.config?.enabled !== false);
+  if (enabled !== true) reject("The provider is disabled for this account or project.");
+  return instance;
+}
+
 function profile(session, grant) {
-  if (!grant.account || !grant.home) disabled();
-  const settings = JSON.parse(text(path.join(session.data, "settings.json")) || "{}");
-  const instance = settings.providerInstances?.[grant.instance];
+  if (!grant.account || !grant.home) unverified();
+  const instance = providerInstance(session, grant);
   const codex = grant.provider === "codex";
-  if (!instance || instance.enabled === false || instance.driver !== (codex ? "codex" : "claudeAgent")) disabled();
   const config = instance.config || {};
   const env = Object.fromEntries((instance.environment || []).map(e => [e.name, e.valueRedacted ? null : e.value]));
   const variable = codex ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR";
   const fallback = variable in env ? env[variable] : process.env[variable] || path.join(os.homedir(), codex ? ".codex" : ".claude");
   const home = resolveHome(config.shadowHomePath || config.homePath || fallback);
-  if (key(home) !== key(resolveHome(grant.home))) disabled();
+  if (key(home) !== key(resolveHome(grant.home))) unverified();
   if (codex) {
     const toml = text(path.join(home, "config.toml"));
     let section = "", enabled = false, version;
@@ -48,11 +65,12 @@ function profile(session, grant) {
     const override = /memories\.version\s*=\s*['"]?(v\d+)/.exec(config.launchArgs || "");
     if (override) version = override[1];
     if (!version && !fs.existsSync(path.join(home, "memories", "MEMORY.md")) && fs.existsSync(path.join(home, "memories_v2"))) version = "v2";
-    if (version && !["v1","v2"].includes(version)) disabled();
+    if (version && !["v1","v2"].includes(version)) unverified();
     return { home, version };
   }
-  if ([env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY].some(x => x === null || /^(1|true)$/i.test(x)) ||
-      env.CLAUDE_CODE_PROJECT_DIR_NAME || process.env.CLAUDE_CODE_PROJECT_DIR_NAME) disabled();
+  if (env.CLAUDE_CODE_DISABLE_AUTO_MEMORY === null || env.CLAUDE_CODE_PROJECT_DIR_NAME === null ||
+      env.CLAUDE_CODE_PROJECT_DIR_NAME || process.env.CLAUDE_CODE_PROJECT_DIR_NAME) unverified();
+  if ([env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY].some(x => /^(1|true)$/i.test(x))) disabled();
   return { home };
 }
 
@@ -63,13 +81,13 @@ function folderRoot(source) {
     if (fs.existsSync(git)) {
       if (fs.lstatSync(git).isDirectory()) return dir;
       const ref = text(git).trim().match(/^gitdir:\s*(.+)$/i);
-      if (!ref) disabled();
+      if (!ref) unverified();
       const gitdir = path.resolve(dir, ref[1]);
       const common = text(path.join(gitdir, "commondir")).trim();
       if (!common) return dir;
       const main = path.resolve(gitdir, common);
       if (path.basename(main) !== ".git" || !fs.existsSync(main) ||
-          key(path.resolve(gitdir, text(path.join(gitdir, "gitdir")).trim())) !== key(git)) disabled();
+          key(path.resolve(gitdir, text(path.join(gitdir, "gitdir")).trim())) !== key(git)) unverified();
       return path.dirname(main);
     }
     const parent = path.dirname(dir);
@@ -87,20 +105,20 @@ async function lookup(session, ctx, args) {
     if (matches.length !== 1) reject("Use 'agent' or one exact, unambiguous linked folder name.");
     return matches[0];
   })();
-  if (!fs.existsSync(source.path) || !fs.statSync(source.path).isDirectory()) disabled();
+  if (!fs.existsSync(source.path) || !fs.statSync(source.path).isDirectory()) unverified();
   const root = provider === "claude" ? folderRoot(source.path) : source.path;
   if (provider === "claude") {
     const encode = p => key(p).replace(/[^a-z0-9]/gi, "-");
     const paths = [grant.root, ...folders.map(f => f.path), ...(grant.excludedFolders ?? [])];
     for (const file of paths) {
       if (key(file) !== key(source.path) && encode(file) === encode(root) && key(file) !== key(root))
-        disabled();
+        unverified();
     }
     for (const file of [path.join(home, "settings.json"), ...new Set([grant.root, source.path, root].flatMap(p =>
       ["settings.json","settings.local.json"].map(name => path.join(p, ".claude", name))))]) {
       const cfg = JSON.parse(text(file) || "{}");
-      if (cfg.autoMemoryEnabled === false || cfg.autoMemoryDirectory || cfg.env?.CLAUDE_CODE_PROJECT_DIR_NAME ||
-          /^(1|true)$/i.test(cfg.env?.CLAUDE_CODE_DISABLE_AUTO_MEMORY)) disabled();
+      if (cfg.autoMemoryDirectory || cfg.env?.CLAUDE_CODE_PROJECT_DIR_NAME) unverified();
+      if (cfg.autoMemoryEnabled === false || /^(1|true)$/i.test(cfg.env?.CLAUDE_CODE_DISABLE_AUTO_MEMORY)) disabled();
     }
   }
   // Only the provider's own Markdown inside this source. Do not follow
@@ -108,7 +126,7 @@ async function lookup(session, ctx, args) {
   const physical = fs.realpathSync(home);
   const inside = file => {
     const rel = path.relative(home, path.resolve(file));
-    if (path.isAbsolute(rel) || rel.startsWith("..") || key(fs.realpathSync(file)) !== key(path.join(physical, rel))) disabled();
+    if (path.isAbsolute(rel) || rel.startsWith("..") || key(fs.realpathSync(file)) !== key(path.join(physical, rel))) unverified();
   };
   let memoryDir, indexName;
   const [row] = await readMemories({
@@ -127,11 +145,11 @@ async function lookup(session, ctx, args) {
       while (parent !== home && !fs.lstatSync(parent, { throwIfNoEntry: false }))
         parent = path.dirname(parent);
       inside(parent);
-      if (!fs.statSync(parent).isDirectory()) disabled();
+      if (!fs.statSync(parent).isDirectory()) unverified();
       const files = parent === dir ? fs.readdirSync(dir, { withFileTypes: true }) : [];
       if (provider === "claude") {
         const indexes = files.filter(f => /^memory\.md$/i.test(f.name));
-        if (indexes.length > 1 || (indexes.length && !indexes[0].isFile())) disabled();
+        if (indexes.length > 1 || (indexes.length && !indexes[0].isFile())) unverified();
         memoryDir = dir;
         indexName = indexes[0]?.name;
       }
@@ -140,7 +158,7 @@ async function lookup(session, ctx, args) {
   });
   const again = session.current();
   if (JSON.stringify(again.grant) !== JSON.stringify(grant) ||
-      again.run.id !== ctx.run.id || JSON.stringify(folders) !== JSON.stringify(again.folders)) disabled();
+      again.run.id !== ctx.run.id || JSON.stringify(folders) !== JSON.stringify(again.folders)) unverified();
   profile(session, again.grant);
   const id = v => createHash("sha256").update(referenceInput(grant, source.path, v)).digest("hex").slice(0, 20);
   const words = args.query?.toLowerCase().split(/\s+/).filter(Boolean) || [];
