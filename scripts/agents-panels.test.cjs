@@ -2425,6 +2425,252 @@ test("an unavailable alternative leaves the original memory usable and a newly e
   assert.match(host.textContent, /按项目分组/);
 });
 
+function memoryClock(t) {
+  const f = dock(t), { api, ctx, panels } = f;
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1800000000000 });
+  ctx.thread.instanceId = "work";
+  ctx.thread.latestRun = { runId: "r1", status: "running" };
+  ctx.threads = [ctx.thread];
+  const notes = [];
+  let reads = 0, write;
+  api.memories = async () => {
+    reads++;
+    return [{ name: "Home", path: ctx.agent.path, entries: structuredClone(notes) }];
+  };
+  api.watchMemoryWrites = (chat, notify) => {
+    assert.equal(chat.id, ctx.thread.id);
+    assert.equal(write, undefined);
+    write = notify;
+    return () => { write = undefined; };
+  };
+  const tick = async ms => { t.mock.timers.tick(ms); await Promise.resolve(); };
+  return { ...f, tick, notes, observe: () => panels.observe(ctx), reads: () => reads,
+    watching: () => !!write, write: (key = "note.md") => write([key]) };
+}
+
+test("memory write bursts refresh an open panel mid-run and merge with the final reply", async t => {
+  const { ctx, host, show, tick, notes, observe, reads, watching, write } = memoryClock(t);
+  show("memory");
+  await tick(0);
+  notes.push(entry("new-note", Date.now()));
+  write();
+  write();
+  await tick(1000);
+  assert.equal(observe(), "new");
+  assert.ok(host.find("Test new-note"));
+  assert.equal(reads(), 2);
+  host.find("Test new-note").click();
+  assert.equal(observe(), false);
+  notes[0].body = "Edited note";
+  write();
+  ctx.thread.latestRun.status = "completed";
+  observe();
+  assert.equal(watching(), false);
+  await tick(2000);
+  assert.equal(observe(), "updated");
+  assert.match(host.textContent, /Edited note/);
+  assert.equal(reads(), 3);
+  await tick(10000);
+  assert.equal(reads(), 3);
+});
+
+test("matching background runs refresh a collapsed Memory pin once, even without file events", async t => {
+  const { ctx, tick, notes, observe, reads, show, host } = memoryClock(t);
+  ctx.thread.provider = "codex";
+  const chat = { ...ctx.thread, id: "other", latestRun: { runId: "r2", status: "running" } };
+  const unrelated = { ...chat, id: "other-account", instanceId: "private", latestRun: null };
+  ctx.threads.push(chat, unrelated);
+  show("tasks");
+  await tick(0);
+  unrelated.latestRun = { runId: "r3", status: "completed" };
+  observe();
+  await tick(1500);
+  assert.equal(reads(), 1);
+  notes.push(entry("background", 3500));
+  chat.latestRun.status = "completed";
+  for (let i = 0; i < 10; i++) observe();
+  await tick(1000);
+  assert.equal(reads(), 1, "a normal reply doesn't immediately re-read the Codex index");
+  await tick(12500);
+  await tick(15000);
+  assert.equal(observe(), "new");
+  assert.ok(host.find("Inbox"));
+  await tick(3000);
+  assert.equal(reads(), 2);
+});
+
+test("memory changes during a read schedule exactly one follow-up and never cross accounts", async t => {
+  const { api, ctx, tick, observe, watching, write, panels } = memoryClock(t);
+  const pending = [];
+  api.memories = signal => new Promise(resolve => pending.push({ signal, resolve }));
+  observe();
+  write();
+  write();
+  await tick(2000);
+  assert.equal(pending.length, 1);
+  pending[0].resolve([{ ...sources[0], entries: [] }]);
+  await tick(0);
+  await tick(2000);
+  assert.equal(pending.length, 2);
+  ctx.memoryAccount = "switched";
+  observe();
+  assert.equal(pending[1].signal.aborted, true);
+  pending[1].resolve([sources[0]]);
+  pending[2].resolve([{ ...sources[0], entries: [] }]);
+  await tick(0);
+  assert.equal(observe(), false);
+  write();
+  panels.destroy();
+  assert.equal(watching(), false);
+  await tick(60000);
+  assert.equal(pending.length, 3);
+});
+
+test("hidden memory changes wait for visibility, reopening and focus bypass the old ten-second cache", async t => {
+  const { show, tick, notes, observe, reads, write } = memoryClock(t);
+  show("tasks");
+  await tick(0);
+  document.visibilityState = "hidden";
+  notes.push(entry("changed", 3500));
+  write();
+  await tick(600);
+  assert.equal(reads(), 1);
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  window.dispatchEvent(new Event("focus"));
+  await tick(0);
+  assert.equal(observe(), "new");
+  assert.equal(reads(), 2);
+  notes[0].body = "Updated while away";
+  await tick(2000);
+  show("memory");
+  await tick(0);
+  assert.equal(observe(), "updated");
+  assert.equal(reads(), 3);
+  await tick(2000);
+  window.dispatchEvent(new Event("focus"));
+  await tick(0);
+  assert.equal(reads(), 4);
+});
+
+test("silent writes get a faster fallback only while the Memory panel has focus", async t => {
+  const { tick, notes, observe, reads, show } = memoryClock(t);
+  let focused = true;
+  document.hasFocus = () => focused;
+  show("memory");
+  await tick(0);
+  notes.push(entry("external", Date.now()));
+  await tick(15000);
+  assert.equal(observe(), "new");
+  assert.equal(reads(), 2);
+  focused = false;
+  await tick(15000);
+  focused = true;
+  show("tasks");
+  await tick(15000);
+  assert.equal(reads(), 2);
+  await tick(15000);
+  assert.equal(reads(), 3);
+});
+
+test("browsing another provider detaches the original writer and ignores its pending signals", async t => {
+  const { api, ctx, host, show, tick, observe, reads, watching, write } = memoryClock(t);
+  api.alternateMemory = current => ({
+    ...current, thread: { ...current.thread, provider: "codex", instanceId: "alternate" },
+  });
+  show("memory");
+  await tick(0);
+  write();
+  host.find("View Codex memories").click();
+  await tick(0);
+  assert.equal(watching(), false);
+  ctx.thread.latestRun.status = "completed";
+  observe();
+  await tick(2000);
+  assert.equal(reads(), 2);
+  const other = { id: "other", provider: "codex", instanceId: "alternate", latestRun: null };
+  ctx.threads.push(other);
+  observe();
+  other.latestRun = { runId: "r3", status: "completed" };
+  observe();
+  await tick(1000);
+  assert.equal(reads(), 2);
+  await tick(12000);
+  await tick(15000);
+  assert.equal(reads(), 3);
+});
+
+test("steady conversation coalesces full scans and doesn't starve a silent edit", async t => {
+  const { api, ctx, tick, notes, observe, show, host } = memoryClock(t);
+  const calls = [];
+  const read = api.memories;
+  api.memories = (signal, target, probe) => {
+    calls.push(probe ? "probe" : "full");
+    return probe ? probe.previous : read(signal, target);
+  };
+  show("memory");
+  await tick(0);
+  notes.push(entry("missed", Date.now()));
+  calls.length = 0;
+  for (let i = 0; i < 12; i++) {
+    ctx.thread.latestRun = { runId: "done" + i, status: "completed" };
+    observe();
+    await tick(1000);
+    await tick(4000);
+    if (i === 5) assert.equal(observe(), "new");
+  }
+  const full = calls.filter(type => type === "full").length;
+  assert.ok(full > 0 && full <= 3, "at most three automatic full reads per minute");
+  assert.ok(calls.includes("probe"));
+  host.find("Refresh Memory").click();
+  assert.equal(calls.at(-1), "full");
+  assert.equal(calls.filter(type => type === "full").length, full + 1);
+});
+
+test("an off-cycle full scan restarts the idle deadline for silent same-name edits", async t => {
+  const { api, ctx, tick, notes, observe } = memoryClock(t);
+  const read = api.memories;
+  api.memories = (signal, target, probe) => probe ? probe.previous : read(signal, target);
+  notes.push(entry("existing", 1000));
+  observe();
+  await tick(0);
+  await tick(45000);
+  ctx.thread.latestRun.status = "completed";
+  observe();
+  await tick(1000);
+  notes[0].body = "Updated without a file event";
+  await tick(14000);
+  assert.equal(observe(), false);
+  await tick(45000);
+  assert.equal(observe(), "updated");
+});
+
+test("a quiet turn check never replaces or loses a write hint, even during a read", async t => {
+  const { api, ctx, observe, tick, write } = memoryClock(t);
+  const probes = [];
+  let resolve;
+  api.memories = async (signal, target, probe) => {
+    probes.push(probe);
+    if (probes.length === 2) await new Promise(done => { resolve = done; });
+    return [{ ...sources[0], entries: [] }];
+  };
+  observe();
+  await tick(0);
+  write("one.md");
+  write("two.md");
+  await tick(1000);
+  assert.deepEqual([...probes[1].changed].sort(), ["one.md", "two.md"]);
+  write("three.md");
+  ctx.thread.latestRun.status = "completed";
+  observe();
+  resolve();
+  await tick(0);
+  await tick(0);
+  await tick(3000);
+  assert.equal(probes.length, 3);
+  assert.deepEqual([...probes[2].changed], ["three.md"]);
+});
+
 test("an active agent observes memory in the background, sharing a scan across tabs and chats", async (t) => {
   const { api, ctx, host, panels, show } = dock(t);
   t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 1800000000000 });

@@ -22,7 +22,8 @@ function memoryFolders(root, tracked, excluded = []) {
 
 // Kept self-contained so the build can embed it in T3's existing frontend bundle.
 // No persistent store, shell, provider calls or writes. Never treat a memory as a command.
-async function readMemories({ provider, sources, excludedFolders = [], home, readFile, listEntries, signal, codexVersion, maxClaudeNotes = 256 }) {
+async function readMemories({ provider, sources, excludedFolders = [], home, readFile, listEntries, signal,
+  codexVersion, maxClaudeNotes = 256, reusableNotes }) {
   const rows = sources.map(({ name, path }) => ({ name, path, entries: [] }));
   if (!rows.length) return rows;
   const unavailable = "Could not read native memory.";
@@ -91,7 +92,7 @@ async function readMemories({ provider, sources, excludedFolders = [], home, rea
     const updatedAt = stamp(field("modified") || field("updated_at")) || createdAt;
     return {
       id: path, path, title: shorten(title || path.split("/").pop()), body: body || title,
-      updatedAt, ...(createdAt ? { createdAt } : {}),
+      updatedAt, ...(createdAt ? { createdAt } : {}), sourceLength: text.length,
     };
   }
 
@@ -155,11 +156,14 @@ async function readMemories({ provider, sources, excludedFolders = [], home, rea
     await each(jobs, async ({ row, path }) => {
       if (remaining <= 0) { row.error = partial; return; }
       try {
-        const text = await read(row, path);
-        if (!text) return;
-        remaining -= text.length;
+        // Only reuse notes still in this authorized directory listing. Cached
+        // entries count towards the same budget, including their front matter.
+        const previous = reusableNotes?.get(path);
+        const text = previous ? null : await read(row, path);
+        if (!previous && !text) return;
+        remaining -= previous ? previous.sourceLength : text.length;
         if (remaining < 0) { row.error = partial; return; }
-        row.entries.push(note(text, path));
+        row.entries.push(previous ?? note(text, path));
       } catch {
         check();
         row.error = partial;

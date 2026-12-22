@@ -573,7 +573,43 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
     const { instanceId } = target;
     return { ...ctx, ...providerScope(instanceId), thread: { ...ctx.thread, provider, instanceId } };
   }
-  async function memories(signal, ctx = current()) {
+  // A native edit reports an absolute path while T3 may use "~". Compare
+  // only the provider-relative suffix. A hint is never a path to open.
+  function memoryKey(path, provider) {
+    if (typeof path !== "string") return;
+    const pattern = provider === "claude"
+      ? /(?:^|\/)(projects\/[^/]+\/memory\/[^/]+\.md)$/i
+      : /(?:^|\/)(memories(?:_v2)?\/(?:memory\.md|extensions\/ad_hoc\/notes\/[^/]+\.md))$/i;
+    return path.replaceAll("\\", "/").match(pattern)?.[1].toLowerCase();
+  }
+
+  // Subscribe to the running chat's existing projection, without loading history.
+  function watchMemoryWrites(chat, notify) {
+    const atom = native.detail.quietThreadAtom(ref(chat.id));
+    const runId = chat.latestRun.runId;
+    const seen = new Set();
+    let previous;
+    function check() {
+      const items = registry.get(atom)?.projection?.turnItems;
+      if (!items || items === previous) return;
+      previous = items;
+      // Limit work on streaming updates. Run completion covers older or omitted items.
+      for (let i = items.length - 1; i >= 0 && i >= items.length - 32; i--) {
+        const item = items[i];
+        if (item.type !== "file_change" || item.runId !== runId || item.status !== "completed" ||
+            seen.has(item.id)) continue;
+        const paths = [item.fileName, ...(item.changes ?? []).flatMap(c => [c.path, c.oldPath])];
+        const keys = paths.map(path => memoryKey(path, chat.provider)).filter(Boolean);
+        if (!keys.length) continue;
+        seen.add(item.id);
+        notify(keys);
+      }
+    }
+    check();
+    return registry.subscribe(atom, check);
+  }
+
+  async function memories(signal, ctx = current(), probe) {
     if (!ctx) return [];
     const a = ctx.agent;
     const sources = [{ name: a.name, path: a.path }, ...a.folders];
@@ -590,8 +626,18 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
         entries: [],
         error: "Cannot identify this provider’s memory folder.",
       }));
+    let reusableNotes;
+    if (probe && ctx.thread.provider === "claude") {
+      reusableNotes = new Map();
+      for (const source of probe.previous) {
+        for (const entry of source.entries) {
+          const key = memoryKey(entry.path, "claude");
+          if (key && !probe.changed.has(key)) reusableNotes.set(entry.path, entry);
+        }
+      }
+    }
     const rows = await readMemories({
-      signal,
+      signal, reusableNotes,
       provider: ctx.thread.provider,
       codexVersion: "auto",
       sources,
@@ -600,6 +646,13 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
       readFile: (input) => run(files.readFile, input, ctx.environmentId, true),
       listEntries: (input) => run(files.listEntries, input, ctx.environmentId, true),
     });
+    // Reused entries are the same objects. A quiet directory check needn't
+    // make the panel hash every body and rebuild its current view.
+    if (probe && rows.length === probe.previous.length && rows.every((row, i) => {
+      const old = probe.previous[i];
+      return row.path === old.path && row.name === old.name && row.error === old.error &&
+        row.entries.length === old.entries.length && row.entries.every((entry, j) => entry === old.entries[j]);
+    })) return probe.previous;
     return rows.map((r, i) => ({ ...r, home: i === 0 }));
   }
   return {
@@ -628,6 +681,7 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
     reference,
     messages,
     alternateMemory,
+    watchMemoryWrites,
     memories,
     toast,
     get platform() {
