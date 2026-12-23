@@ -13,10 +13,9 @@ const key = file => {
   return process.platform === "win32" ? name.toLowerCase() : name;
 };
 
+/** @returns {never} */
 function reject(message) {
-  const error = new Error(message);
-  error.public = true;
-  throw error;
+  throw Object.assign(new Error(message), { public: true });
 }
 
 // T3's stdio transport supplies a thread id, but ordinary terminals can have
@@ -29,13 +28,14 @@ function createSession({ home, environment, agent, project, thread = process.env
     reject("Wrong T3 environment.");
   const db = new DatabaseSync(path.join(data, "statev2.sqlite"), { readOnly: true });
   db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=400");
-  const base = db.prepare("SELECT workspace_root FROM projection_projects WHERE project_id=?").get(project)?.workspace_root;
-  if (!base) { db.close(); reject("Unknown Agent project."); }
+  const workspace = db.prepare("SELECT workspace_root FROM projection_projects WHERE project_id=?").get(project)?.workspace_root;
+  if (typeof workspace !== "string" || !workspace) { db.close(); reject("Unknown Agent project."); }
+  const base = workspace;
   const root = path.join(base, ".my-t3-agents", environment, agent);
   const registration = path.join(root, "chats", encodeURIComponent(thread) + ".json");
   function row(sql, ...args) {
     const item = db.prepare(sql).get(...args);
-    return item?.payload_json ? JSON.parse(item.payload_json) : null;
+    return item?.payload_json ? JSON.parse(String(item.payload_json)) : null;
   }
   function context() {
     if (key(fs.realpathSync(registration)) !== key(path.join(fs.realpathSync(base), path.relative(base, registration)))) reject("Untrusted Agent registration.");
@@ -52,7 +52,15 @@ function createSession({ home, environment, agent, project, thread = process.env
         grant.project !== project || key(target.workspace_root) !== key(base) || key(base) !== key(grant.root) ||
         grant.instance !== active.providerInstanceId || !["codex", "claude"].includes(grant.provider))
       reject("This thread is not an enrolled top-level Agent chat.");
-    return { grant, active, folders: memoryFolders(base, JSON.parse(target.tracked_folders_json || "[]"), grant.excludedFolders) };
+    const tracked = JSON.parse(String(target.tracked_folders_json || "[]"));
+    // Discovery can change in T3 while this chat's desktop is disconnected.
+    // Recompute exclusions from the opt-in list at *each* authorized lookup.
+    if (Array.isArray(grant.includedFolders)) {
+      const included = new Set(grant.includedFolders.map(key));
+      grant.excludedFolders = [...new Set([...(grant.excludedFolders ?? []),
+        ...tracked.filter(f => f.discovered && !included.has(key(f.path))).map(f => f.path)])];
+    }
+    return { grant, active, folders: memoryFolders(base, tracked, grant.excludedFolders) };
   }
   function runById(id) {
     return row("SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id=? AND run_id=?", thread, id);
@@ -61,7 +69,7 @@ function createSession({ home, environment, agent, project, thread = process.env
     if (!ids.length) return [];
     try {
       return db.prepare("SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id=? AND run_id IN (SELECT value FROM json_each(?))")
-        .all(thread, JSON.stringify(ids)).map(row => JSON.parse(row.payload_json));
+        .all(thread, JSON.stringify(ids)).map(row => JSON.parse(String(row.payload_json)));
     } catch {
       // Optional display information must never hold up a verified delivery.
       return [];
@@ -93,7 +101,7 @@ function createSession({ home, environment, agent, project, thread = process.env
         "WHERE t.thread_id=? AND t.run_id=? AND t.provider_thread_id=? AND n.parent_node_id=? AND t.parent_item_id IS NULL AND t.status='running' AND t.type='dynamic_tool'"
       ).all(thread, run.id, run.providerThreadId, run.rootNodeId);
       if (calls.some(({ payload_json }) => {
-        const call = JSON.parse(payload_json);
+        const call = JSON.parse(String(payload_json));
         return call.toolSource?.key === "mcp:" + SERVER &&
           [SERVER + "." + name, "mcp__" + SERVER + "__" + name].includes(call.toolName) &&
           Object.keys(call.input || {}).length === Object.keys(args).length &&
@@ -133,10 +141,10 @@ function createSession({ home, environment, agent, project, thread = process.env
       ) SELECT * FROM work ORDER BY started_at, subagent_id
     `).all(thread, JSON.stringify(runIds));
     for (const row of records) {
-      if (deadline && Date.parse(row.started_at) > deadline) continue;
+      if (deadline && Date.parse(String(row.started_at)) > deadline) continue;
       const nodes = groups.get(row.run_id) || [];
       nodes.push({ id: row.subagent_id, parent: row.parent_node_id, child: row.child_thread_id,
-        status: deadline && Date.parse(row.reported_at) > deadline ? "unknown" : row.status });
+        status: deadline && Date.parse(String(row.reported_at)) > deadline ? "unknown" : row.status });
       groups.set(row.run_id, nodes);
     }
     return groups;
@@ -147,7 +155,7 @@ function createSession({ home, environment, agent, project, thread = process.env
       "SELECT t.ordinal,t.payload_json FROM orchestration_v2_projection_turn_items t JOIN orchestration_v2_projection_nodes n ON n.node_id=t.node_id AND n.thread_id=t.thread_id AND n.run_id=t.run_id " +
       "WHERE t.thread_id=? AND t.run_id=? AND t.provider_thread_id=? AND n.parent_node_id=? AND t.parent_item_id IS NULL AND t.status='completed' AND t.type='dynamic_tool' AND instr(t.payload_json,?)>0 ORDER BY t.ordinal"
     ).all(thread, run.id, run.providerThreadId, run.rootNodeId, SERVER).flatMap(({ ordinal, payload_json }) => {
-      const c = JSON.parse(payload_json);
+      const c = JSON.parse(String(payload_json));
       if (c.toolSource?.key !== "mcp:" + SERVER || !Array.isArray(c.output) ||
           ![SERVER + ".task_update", "mcp__" + SERVER + "__task_update"].includes(c.toolName)) return [];
       const updates = [];
@@ -198,7 +206,7 @@ function createSession({ home, environment, agent, project, thread = process.env
       "SELECT t.ordinal,t.payload_json FROM orchestration_v2_projection_turn_items t JOIN orchestration_v2_projection_nodes n ON n.node_id=t.node_id AND n.thread_id=t.thread_id AND n.run_id=t.run_id " +
       "WHERE t.thread_id=? AND t.run_id=? AND t.provider_thread_id=? AND n.parent_node_id=? AND t.ordinal>? AND t.parent_item_id IS NULL AND t.status='completed' AND t.type='assistant_message' ORDER BY t.ordinal"
     ).all(thread, runId, run.providerThreadId, run.rootNodeId, call.ordinal)
-      .map(v => ({ ...JSON.parse(v.payload_json), ordinal: v.ordinal }))
+      .map(v => ({ ...JSON.parse(String(v.payload_json)), ordinal: v.ordinal }))
       .filter(m => !m.streaming && m.delivery !== "async" &&
         (m.phase === "final_answer" || (!m.phase && run.modelSelection?.instanceId === run.providerInstanceId)));
     const last = replies.at(-1);

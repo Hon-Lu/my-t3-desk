@@ -3,11 +3,27 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { bindSidebar } = require("./agents-sidebar.cjs");
-const { groupedChatKeys } = require("../src/agents/app.cjs");
+const { groupedChatKeys, homeShortcut } = require("../src/agents/app.cjs");
 const {
   chatSignal, signalCounts, chatShortcuts, startChatDrag, startTaskDrag,
 } = require("../src/agents/sidebar.cjs");
 const { translate } = require("../src/agents/locale.cjs");
+
+test("Home shortcuts avoid T3's composer host binding, AltGr, terminal, menu and IME events", () => {
+  const event = { ctrlKey: true, altKey: true, key: "h" };
+  assert.equal(homeShortcut(event), "main");
+  assert.equal(homeShortcut({ ...event, key: "H", shiftKey: true }), "topic");
+  for (const change of [{ altKey: false, shiftKey: true }, { ctrlKey: false }, { key: "n" },
+    { metaKey: true }, { defaultPrevented: true }, { repeat: true }, { isComposing: true },
+    { getModifierState: key => key === "AltGraph" }]) {
+    assert.equal(homeShortcut({ ...event, ...change }), null);
+  }
+  for (const selector of ["dialog", "[role=dialog]", "[role=menu]", "[data-terminal-owner]", "[data-side-chat-pane]"])
+    assert.equal(homeShortcut({ ...event, target: { closest: s => s.includes(selector) } }), null);
+  assert.equal(translate("Home activity", "zh"), "Home 活动");
+  assert.equal(translate("Go to Home Agent", "zh"), "前往 Home Agent");
+  assert.equal(translate("New topic", "zh"), "另开话题");
+});
 
 test("sidebar bindings take native selectors and the reference sensor, failing closed on drift", () => {
   const js = [

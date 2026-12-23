@@ -215,12 +215,35 @@ function createPanelModel(api) {
     return state === "active" || state === "done" ? state : "inbox";
   }
 
+  // Bind Home updates to the same card in the list and on the pin. The
+  // saved task keeps its original state, delivery history and read receipts.
+  function listState(task, work) {
+    const stage = phase(task);
+    if (stage === "ask" || work?.stage === "ask") return "ask";
+    if (stage === "active" && work?.stage === "replied") return "replied";
+    return stage;
+  }
+  function listRows(items, home) {
+    const rows = [], seen = new Set();
+    for (const task of items) {
+      if (rules.archived(task)) continue;
+      const work = home?.linked.get(task.id);
+      if (work) seen.add(work);
+      rows.push({ task, work, id: task.id, stage: listState(task, work) });
+    }
+    if (home) for (const work of home.groups.values()) {
+      if (!seen.has(work)) rows.push({ task: undefined, work, id: work.key, stage: work.stage });
+    }
+    return rows.map(row => ({ ...row, category: row.stage === "active" || row.stage === "done" ? row.stage : "inbox" }));
+  }
+
   // A receipt belongs to the card revision that was displayed, not to the
   // size of its list. Never write a read event into the shared task journal.
   const emptyScopes = new Set(), unsaved = new Map();
   let lastSignals = new Map();
   function taskUpdates(ctx, items, viewed = null) {
     const cacheKey = key(ctx, "task-seen-v1");
+    const linked = items.length && api.homeActivity?.inbox(ctx).linked;
     const saved = unsaved.get(cacheKey) ?? api.store(cacheKey) ?? (emptyScopes.has(cacheKey) ? [] : null);
     if (!saved && !items.length) {
       emptyScopes.add(cacheKey);
@@ -257,8 +280,9 @@ function createPanelModel(api) {
       }
       const seen = previous && signals !== previous && new Set(previous);
       const changed = seen && signals.some(value => !seen.has(value));
-      const read = !saved || viewed === category || (same && old.read && !changed);
-      if (!read) unread.add(category);
+      const shown = linked?.has(task.id) && listState(task, linked.get(task.id)) !== stage ? "inbox" : category;
+      const read = !saved || viewed === shown || (same && old.read && !changed);
+      if (!read) unread.add(shown);
       next.push({ id: task.id, at: task.updatedAt, category, stage, run, signalVersion: 2, signals, read });
     }
     lastSignals = samples;
@@ -427,10 +451,11 @@ function createPanelModel(api) {
   }
 
   function count() {
-    return tasks(api.current()).filter(task => phase(task) === "ask").length;
+    const ctx = api.current();
+    return ctx ? listRows(tasks(ctx), api.homeActivity?.inbox(ctx)).filter(row => row.stage === "ask").length : 0;
   }
 
-  return { tasks, bucket, phase, acceptTarget, confirmation, latest, complete, alreadyLinked, eligible, choices, reply, change, count, memoryIndex, taskUpdates, rules, timestamp };
+  return { tasks, bucket, phase, listRows, acceptTarget, confirmation, latest, complete, alreadyLinked, eligible, choices, reply, change, count, memoryIndex, taskUpdates, rules, timestamp };
 }
 
 const paths = {
@@ -755,19 +780,53 @@ function createPanels(api) {
     mounted?.receive?.(feed);
   }
 
+  // Coalesce writes and settled turns without subscribing to background
+  // transcripts. A write during a scan still gets one trailing refresh.
+  function invalidate(current, keys = []) {
+    if (feed !== current) return;
+    current.dirty = true;
+    for (const key of keys) current.changed.add(key);
+    if (current.loading || current.timer || document.visibilityState === "hidden") return;
+    current.timer = setTimeout(() => {
+      current.timer = null;
+      if (current === feed && current.dirty) scan();
+    }, Math.max(500, (current.at || 0) + 1800 - Date.now()));
+  }
+
+  function watch(ctx, target) {
+    const current = feed;
+    if (!current) return;
+    const matches = r => r.instanceId === target.thread.instanceId && r.provider === target.thread.provider;
+    const ended = new Set((ctx.threads || [ctx.thread]).filter(r => matches(r) && r.latestRun?.runId &&
+      ["completed", "failed", "interrupted", "cancelled"].includes(r.latestRun.status)).map(r => r.latestRun.runId));
+    if (current.ended && [...ended].some(id => !current.ended.has(id))) invalidate(current);
+    current.ended = ended;
+    const id = matches(ctx.thread) && ctx.thread.latestRun?.status === "running" && ctx.thread.latestRun.runId;
+    if (current.run === id) return;
+    current.unwatch?.();
+    current.run = id;
+    current.unwatch = id ? api.watchMemoryWrites?.(ctx.thread, keys => invalidate(current, keys)) : null;
+  }
+
   async function scan(force = false) {
     const current = feed;
     if (!current || current.loading || document.visibilityState === "hidden") return;
-    if (!force && current.at && Date.now() - current.at < 10000) return;
+    if (!force && !current.dirty && current.at && Date.now() - current.at < 2000) return;
     const target = memoryContext(api.current());
     const valid = () => current === feed && current.id === memoryScope(memoryContext(api.current()));
     if (current.id !== memoryScope(target)) return;
+    const probe = !force && current.dirty && current.notes && Date.now() - current.fullAt < 20000
+      ? { previous: current.notes, changed: current.changed } : undefined;
+    current.dirty = false;
+    current.changed = new Set();
     current.loading = true;
     if (force) mounted?.receive?.(current);
     try {
-      const sources = await api.memories(current.controller.signal, target);
+      const sources = await api.memories(current.controller.signal, target, probe);
       if (!valid()) return;
-      current.index = model.memoryIndex(target, sources);
+      if (!probe) current.fullAt = Date.now();
+      if (sources !== probe?.previous) current.index = model.memoryIndex(target, sources);
+      if (target.thread.provider === "claude") current.notes = sources;
       current.error = "";
     } catch (e) {
       if (valid()) current.error = e?.message || true;
@@ -775,6 +834,7 @@ function createPanels(api) {
       current.loading = false;
       if (valid()) {
         current.at = Date.now();
+        if (current.dirty) invalidate(current);
         notifyReadChange();
         mounted?.receive?.(current);
       }
@@ -786,7 +846,10 @@ function createPanels(api) {
     const target = memoryContext(ctx);
     if (target === ctx) memoryChoice = null;
     const id = memoryScope(target);
-    if (feed?.id === id) return feed?.unread ?? false;
+    if (feed?.id === id) {
+      watch(ctx, target);
+      return feed?.unread ?? false;
+    }
     feed?.stop();
     feed = null;
     if (!id) return false;
@@ -796,13 +859,17 @@ function createPanels(api) {
       const key = feed?.index?.cacheKey;
       if (key && event.key?.endsWith(key)) syncReceipts(key);
     };
-    const timer = setInterval(poll, 60000);
+    const timer = setInterval(() => {
+      if (Date.now() - feed.fullAt >= 60000 || (mounted?.kind === "memory" && document.hasFocus?.() !== false)) poll();
+    }, 15000);
     window.addEventListener("focus", poll);
     document.addEventListener("visibilitychange", poll);
     window.addEventListener("storage", stored);
     feed = {
-      id, controller, unread: false,
+      id, controller, unread: false, changed: new Set(), fullAt: 0,
       stop() {
+        this.unwatch?.();
+        clearTimeout(this.timer);
         controller.abort();
         clearInterval(timer);
         window.removeEventListener("focus", poll);
@@ -810,11 +877,14 @@ function createPanels(api) {
         window.removeEventListener("storage", stored);
       },
     };
+    watch(ctx, target);
     poll();
     return false;
   }
 
-  async function memoryMenu(event, trigger, { group, modified } = {}) {
+  /** @param {{group?: string, modified?: boolean}} [options] */
+  async function memoryMenu(event, trigger, options = {}) {
+    const { group, modified } = options;
     if (event.type === "keydown" && event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
     event.preventDefault();
     event.stopPropagation();
@@ -876,7 +946,7 @@ function createPanels(api) {
     root.append(head, help, content, footer);
     container.append(root);
 
-    let loading = false, busy = false, error = "", instructions = null;
+    let loading = false, busy = false, error = /** @type {string | true} */ (""), instructions = null;
     let { info = false, selected = null, category = "inbox", tracking = null,
       folds = new Map(), delivery = null, trialTop = null,
       group = null, search = "", find = false, modified = false, unreadOnly = false, zeros = false,
@@ -909,7 +979,7 @@ function createPanels(api) {
       content.addEventListener(event, cancelLanding, { passive: true });
     const replyMeasures = new WeakMap();
     const regions = new Map(), openRows = new Map(), moving = new Map();
-    const view = { kind, root, identity, memoryId, canSwitch, locale, sync, refresh, track, snapshot, visible: new Set(),
+    const view = { kind, root, identity, memoryId, canSwitch, locale, sync, refresh, track, openWork, snapshot, visible: new Set(),
       release: kind === "tasks" ? () => {
         dismissTrack?.();
         stopMotion();
@@ -921,6 +991,13 @@ function createPanels(api) {
       } : null,
       receive: kind === "memory" ? receive : null };
     mounted = view;
+    if (kind === "tasks") root.addEventListener("keydown", event => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || confirming ||
+          busy || !selected || delivery || !current() || !content.querySelectorAll(".mth-work").length) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setSelected(null);
+    });
     const current = () => {
       if (mounted !== view) return false;
       const live = api.current();
@@ -934,7 +1011,7 @@ function createPanels(api) {
     const foreground = () => !document.hidden && document.visibilityState !== "hidden" && document.hasFocus?.() !== false;
     function taskSnapshot() {
       const reply = category === "done" && !selected && !tracking ? null : model.latest(ctx.thread.id);
-      return JSON.stringify([reply?.id, reply?.text?.length, api.taskHistory?.version(ctx),
+      return JSON.stringify([api.homeActivity?.version(ctx), reply?.id, reply?.text?.length, api.taskHistory?.version(ctx),
         foreground(), [...taskUnread], trialTop != null && trial?.rows,
         model.tasks(ctx).map(task => [task.id, task.updatedAt, task.runId, model.bucket(task), model.phase(task)])]);
     }
@@ -965,7 +1042,9 @@ function createPanels(api) {
       Object.assign(ctx, updated);
       const fields = [...content.querySelectorAll("input,.mta-p-select")];
       const focused = document.activeElement;
-      const branch = focused?.getAttribute?.("data-mta-branch");
+      const branch = content.contains(focused) && focused?.getAttribute?.("data-mta-branch");
+      const parent = branch && focused.closest?.(".mth-section")?.querySelector(".mta-p-section")?.getAttribute("data-mta-branch");
+      const headerIndex = head.contains(focused) ? [...head.children].indexOf(focused) : -1;
       // A short loading placeholder has the wrong anchor for the saved page.
       const edge = pendingTop == null && content.scrollTop && content.getBoundingClientRect?.();
       const anchor = edge && [...content.querySelectorAll("[data-mta-branch]")].find(el => {
@@ -975,12 +1054,13 @@ function createPanels(api) {
       const anchorTop = anchor && anchor.getBoundingClientRect().top;
       const tab = focused?.classList?.contains("mta-p-tab") && content.contains(focused);
       const index = fields.indexOf(focused);
-      const start = focused?.selectionStart, end = focused?.selectionEnd;
+      const field = /** @type {HTMLInputElement} */ (focused);
+      const start = field?.selectionStart, end = field?.selectionEnd;
       view.locale = language;
       ({ t, labels, status, relative } = panelCopy(language));
       paint();
       const replacement = branch ? branchButton(branch) : tab ? content.querySelector('.mta-p-tab[aria-pressed="true"]') :
-        content.querySelectorAll("input,.mta-p-select")[index];
+        headerIndex >= 0 ? head.children[headerIndex] : content.querySelectorAll("input,.mta-p-select")[index];
       if (anchor && !landing && pendingTop == null) {
         const kept = branchButton(anchor.getAttribute("data-mta-branch"));
         if (kept) {
@@ -994,7 +1074,8 @@ function createPanels(api) {
           else restore();
         }
       }
-      replacement?.focus({ preventScroll: true });
+      const restoreFocus = replacement && !replacement.disabled ? replacement : parent && branchButton(parent);
+      restoreFocus?.focus?.({ preventScroll: true });
       if (replacement && start != null) replacement.setSelectionRange(start, end);
     }
 
@@ -1042,6 +1123,7 @@ function createPanels(api) {
 
     let confirming;
     function setSelected(value, confirm, destination) {
+      const prior = selected;
       landing = destination;
       confirming = confirm;
       trialTop = null;
@@ -1050,6 +1132,31 @@ function createPanels(api) {
       selected = value;
       info = false;
       paint(value ? 0 : scroll);
+      if (kind === "tasks" && !destination && (value || prior)) {
+        const back = head.children[0];
+        const row = !value && branchButton(JSON.stringify(["card", prior]));
+        (row || (value ? back : content.querySelector?.('.mta-p-tab[aria-pressed="true"]')))?.focus({ preventScroll: true });
+      }
+    }
+
+    function openWork({ tab, id }) {
+      if (!current() || kind !== "tasks" || tracking || busy || dismissTrack || openingTrack) return;
+      const home = api.homeActivity?.inbox(ctx);
+      if (!home) return;
+      const rows = model.listRows(model.tasks(ctx), home);
+      const match = item => !id || item.id === id;
+      const choices = rows.filter(row => row.work && (tab === "rules" ? row.work.rules : row.work.jobs).some(match));
+      const row = (id && choices[0]) || choices.find(r => r.stage === "ask") ||
+        choices.sort((a, b) => b.work.at - a.work.at)[0];
+      const prior = category;
+      category = row?.category || "inbox";
+      delivery = null;
+      const section = tab === "rules" ? "rule" : "job";
+      const target = id && row?.work[section + "s"].find(match);
+      const key = target && homeKey(target, section);
+      if (key) folds.set(key, true);
+      setSelected(row?.id || null, null, key && { key, focus: true });
+      if (category !== prior) scroll = 0;
     }
 
     function switchMemory(event, btn) {
@@ -1128,6 +1235,14 @@ function createPanels(api) {
         searchButton.disabled = !memory || !!error;
         head.append(searchButton);
       }
+      if (kind === "tasks" && api.homeActivity && !tracking && category !== "archive") {
+        const home = api.homeActivity.inbox(ctx);
+        if (home.available) {
+          const reload = tool(t("Refresh tasks", "刷新任务"), "refresh", () => api.homeActivity.refresh(ctx));
+          reload.disabled = !!home.busy;
+          head.append(reload);
+        }
+      }
       if (kind !== "tasks") {
         const reload = tool(t("Refresh ", "刷新") + labels[kind], "refresh", () => load(false));
         reload.disabled = loading || (kind === "memory" && !provider);
@@ -1146,8 +1261,8 @@ function createPanels(api) {
       if (info) {
         const details = {
           tasks: t(
-            "Requests come first, then replies. Follow up to keep working or use the checkmark to close a task. Only you can close it. Further work needs a new task. T3 handles permissions separately.",
-            "收件箱优先显示需要你处理的事项，再显示已回复的任务。追问可继续工作，点击勾号可验收整项任务。只有你能结案，后续工作请新建任务。工具授权仍由 T3 处理。"),
+            "Inbox shows requests before replies. Ask in Home to schedule work. Open a task to review its permissions, runs and reports. Only you can accept a delivery. T3 handles tool approvals separately.",
+            "收件箱优先显示待确认事项，再显示回复。在 Home 对话中交代定时工作，打开任务可核对权限、执行记录和回报。只有你能验收交付。工具授权仍由 T3 处理。"),
           memory: t(
             "Click the provider name to browse its memories without changing the chat model. Each tab shows the five latest changes. Open an entry or use @ to mark it as read. Right-click a category or source to mark that type of change as read. Right-click Memory to mark everything as read. Find older entries under Sources or in search.",
             "点击服务商名称可切换查看不同服务商的记忆，不会更改对话模型。每个分类显示最近的五条变更。打开单条记忆或使用 @ 引用即可标为已读。右键点击分类或来源可将该类变更标为已读，右键点击记忆标签页可全部标为已读。可在来源中查看或搜索历史记忆。"),
@@ -1156,6 +1271,9 @@ function createPanels(api) {
             "这些指引保存在智能体的主文件夹中。T3 另行提供关联文件夹的路径。各模型服务商会自行决定加载哪些文件，并独立管理记忆。"),
         };
         help.replaceChildren(note(details[kind]));
+        if (kind === "tasks" && api.homeActivity && !api.homeActivity.inbox(ctx).available)
+          help.append(note(t("Connect to a local T3 desktop with Agent tools to run or schedule work.",
+            "请连接到已安装智能体工具的本机 T3，才能派工或安排定时任务。")));
         if (trial && kind === "tasks" && !tracking && !selected && category !== "archive") {
           help.append(link(previewTitle, () => {
             trialTop = content.scrollTop;
@@ -1459,8 +1577,9 @@ function createPanels(api) {
         fn();
         if (restore) content.querySelector('.mta-p-tab[aria-pressed="true"]')?.focus({ preventScroll: true });
         if (!from?.width) return;
-        const to = tabIndicator?.getBoundingClientRect();
-        if (to?.width) tabIndicator.animate([
+        const indicator = /** @type {HTMLElement} */ (tabIndicator);
+        const to = indicator?.getBoundingClientRect();
+        if (to?.width) indicator.animate([
           { transform: "translateX(" + (from.left - to.left) + "px) scaleX(" + (from.width / to.width) + ")" },
           { transform: "none" },
         ], { duration: 180, easing: "cubic-bezier(.4, 0, .2, 1)" });
@@ -2523,7 +2642,34 @@ function createPanels(api) {
       return section;
     }
 
-    function taskRow(task) {
+    function homeRow(work) {
+      const { state, meta, preview } = api.homeActivity.summary(work);
+      const line = span("mta-p-row mta-p-meta", span("mth-state", state), span("mta-p-clip", meta));
+      const open = button(work.title, () => setSelected(work.key), "mta-p-item mta-p-grow",
+        span("mta-p-summary", work.title), preview && span("mta-p-clip mta-p-excerpt", String(preview).slice(0, 180)), line);
+      open.setAttribute("aria-description", [state, meta].filter(Boolean).join(" · "));
+      open.setAttribute("data-mta-branch", JSON.stringify(["card", work.key]));
+      return div("mta-p-row mta-p-record mta-p-task", open);
+    }
+
+    function homeKey(item, section) {
+      return JSON.stringify(["home", section, item.id, item.revision]);
+    }
+    function homeDetail(work, original) {
+      return api.homeActivity.detail(ctx, work, {
+        root, button, leave, original,
+        fold(item, section, label, glyph, initial, render) {
+          const key = homeKey(item, section);
+          const open = folds.get(key) ?? initial;
+          const body = region(key);
+          if (open) render(body);
+          const toggle = sectionToggle(key, label, open, glyph);
+          return node("section", "mth-section", toggle, body);
+        },
+      });
+    }
+
+    function taskRow(task, work) {
       const v = task.versions.length;
       const family = activity?.read(task);
       const stage = model.phase(task);
@@ -2555,13 +2701,16 @@ function createPanels(api) {
         stage === "active" ? task.note : (turn?.reply?.text || model.reply(task)?.text || task.note);
       const preview = detail && span("mta-p-clip mta-p-excerpt", detail.trim().slice(0, 180)
         .replace(/^[#>*\s-]+/, "").replace(/\*\*/g, "").replace(/\s+/g, " "));
+      const summary = work && api.homeActivity.summary(work);
+      const linked = summary && span("mta-p-clip mth-linked", [summary.state, summary.preview || summary.meta].filter(Boolean).join(" · "));
       const open = button(task.title, () => setSelected(task.id), "mta-p-item mta-p-grow",
-        span("mta-p-summary", task.title), progress, preview, closed && meta);
+        span("mta-p-summary", task.title), progress, preview, linked, closed && meta);
+      open.setAttribute("data-mta-branch", JSON.stringify(["card", task.id]));
       open.addEventListener("pointerdown", event => {
         if (!busy && current()) api.startTaskDrag?.(event, task, () => dropTask(task));
       });
-      if (progress) open.setAttribute("aria-description",
-        [state.title, solo, meta.textContent].filter(Boolean).join(" · "));
+      if (progress || linked) open.setAttribute("aria-description",
+        [state?.title, solo, meta.textContent, linked?.textContent].filter(Boolean).join(" · "));
       const body = closed ? open : div("mta-p-task-body mta-p-grow", open, meta);
       const line = div("mta-p-row mta-p-record mta-p-task", body, canFollow &&
         tool(t("Follow up in original chat", "在原对话中追问"), "at", () => follow(task)));
@@ -2713,7 +2862,7 @@ function createPanels(api) {
         "无法核实此回复。请打开原对话进行核对。")) : note(t("Original reply unavailable.", "原回复暂不可用。"));
     }
 
-    function taskDetail(task) {
+    function taskDetail(task, homeWork) {
       if (!task) {
         api.taskReplies?.release();
         return empty(t("This task is no longer tracked.", "已停止跟踪此任务。"));
@@ -2811,6 +2960,7 @@ function createPanels(api) {
           div("mta-p-row mta-p-meta", icon("bookmark"), name(model.bucket(task) === "archive" ? t("Archived", "已归档") : status[stage]),
             relative(Math.max(task.updatedAt, family?.turn?.completedAt || 0)) + (v && !splitReply ? " · v" + v : ""));
       const body = node("article", "mta-p-reading", meta, node("h2", "", task.title));
+      if (homeWork) body.append(homeDetail(homeWork, task.threadId));
       if (stage === "active" && family?.turn?.activityAt)
         body.append(note(t("Last activity ", "最近活动 ") + relative(family.turn.activityAt)));
       if (stage === "ask" && family?.turn?.pending) body.append(note(t("Input or approval needed in chat", "请在对话中回答或批准请求")));
@@ -2893,6 +3043,7 @@ function createPanels(api) {
           t("Save this reply as the first delivery. ", "将此回复保存为首次交付。");
         else if (!v) saved = t("Close without a delivery? ", "未关联交付，仍要结案吗？");
         else if (stage !== "replied") saved = t("Keep v" + v + " as the last delivery. ", "保留上次交付 v" + v + "。");
+        if (homeWork) saved += t("Linked rules and permissions stay unchanged. ", "关联规则和执行权限保持不变。");
         const warning = note(saved + t("This task can’t be reopened.", "结案后无法重新打开。"));
         warning.setAttribute("role", "alert");
         const cancel = link(t("Cancel", "取消"), event => {
@@ -2959,7 +3110,7 @@ function createPanels(api) {
       const end = Math.min(start + size, rows.length);
       if (!rows.length) out.append(empty(search.trim() ? t("No matching tasks.", "没有匹配的任务。") :
         t("Tasks appear here 30 days after acceptance.", "任务验收满 30 天后会在此显示。")));
-      else out.append(...rows.slice(start, end).map(taskRow));
+      else out.append(...rows.slice(start, end).map(task => taskRow(task)));
       const prev = tool(t("Previous page", "上一页"), "left", () => { archivePage--; paint(0); });
       const next = tool(t("Next page", "下一页"), "right", () => { archivePage++; paint(0); });
       prev.disabled = !start;
@@ -2993,28 +3144,62 @@ function createPanels(api) {
       }
       const prior = category === "archive" && history?.find(t => t.id === (tracking?.updateId || selected));
       if (tracking) return trackingForm(prior && !tasks.some(t => t.id === prior.id) ? tasks.concat(prior) : tasks);
-      if (selected) return content.append(taskDetail(tasks.find((task) => task.id === selected) || prior));
+      const home = api.homeActivity?.inbox(ctx);
+      if (home?.error) {
+        const warning = div("mta-p-warning", home.error);
+        warning.setAttribute("role", "alert");
+        content.append(warning);
+      }
+      if (home?.busy) {
+        const progress = note(t("Updating…", "正在更新…"));
+        progress.setAttribute("role", "status");
+        content.append(progress);
+      }
+      if (selected) {
+        const work = home?.groups.get(selected);
+        if (home && foreground()) api.homeActivity.seen(ctx, work || home.linked.get(selected));
+        if (work) return content.append(node("article", "mta-p-reading", node("h2", "", work.title), homeDetail(work)));
+        if (home && String(selected).startsWith("home:"))
+          return content.append(empty(t("This work is no longer available. Check the connection or return to the list.",
+            "这项工作暂时不可用。请检查连接或返回列表。")));
+        return content.append(taskDetail(tasks.find(task => task.id === selected) || prior, home?.linked.get(selected)));
+      }
       if (foreground()) {
         const before = taskUnread.size;
         taskUnread = model.taskUpdates(ctx, tasks, category);
         if (taskUnread.size !== before) api.changed();
         lastTasks = taskSnapshot();
       }
+      const rows = model.listRows(tasks, home);
+      const items = rows.filter(row => row.category === category);
+      if (home?.unread.size && foreground()) for (const row of items) api.homeActivity.seen(ctx, row.work);
       const tabs = filters(t("Task status", "任务状态"));
       for (const [id, title] of [["inbox", t("Inbox", "收件箱")], ["active", status.active], ["done", t("Accepted", "已验收")]]) {
-        const count = tasks.filter((task) => model.bucket(task) === id).length;
-        tabs.append(tab(title, category === id, () => { category = id; paint(0); }, count,
-          count > 0 && taskUnread.has(id)));
+        const group = rows.filter(row => row.category === id);
+        const updated = home?.unread.size && group.some(row => row.work?.jobs.some(job => home.unread.has(job.id)));
+        tabs.append(tab(title, category === id, () => { category = id; paint(0); }, group.length,
+          group.length > 0 && (taskUnread.has(id) || !!updated)));
       }
       content.append(tabs);
-      const items = tasks.filter(task => model.bucket(task) === category);
-      if (!items.length) content.append(empty(category === "inbox" ? t("No replies or requests yet.", "暂无回复或待处理事项。") :
-        category === "done" ? t("No tasks accepted in the last 30 days.", "最近 30 天没有已验收的任务。") : t("No work in progress.", "暂无工作中的任务。")));
-      for (const [id, label] of Object.entries(status)) {
-        const time = task => Math.max(task.updatedAt, activity?.read(task)?.turn?.completedAt || 0);
-        const section = items.filter(task => model.phase(task) === id).sort((a, b) => time(b) - time(a));
+      if (home?.restricted && category === "inbox") content.append(hint(t(
+        "Access lost. Relink the original T3 project to see its work, rules and history.",
+        "已失去访问权限。重新关联原 T3 项目后可查看工作、规则和历史记录。")));
+      if (!items.length && !(home?.restricted && category === "inbox")) content.append(empty(category === "inbox" ?
+        t("No replies or requests yet.", "暂无回复或待处理事项。") : category === "done" ?
+        t("No tasks accepted in the last 30 days.", "最近 30 天没有已验收的任务。") : t("No work in progress.", "暂无工作中的任务。")));
+      for (const [id, label] of Object.entries({ ...status, inactive: t("Inactive", "未启用") })) {
+        const time = ({ task, work }) => Math.max(task?.updatedAt || 0, work?.at || 0,
+          task && activity?.read(task)?.turn?.completedAt || 0);
+        const section = items.filter(row => row.stage === id).sort((a, b) => time(b) - time(a));
         if (section.length) content.append(div("mta-p-row mta-p-status " + "mta-p-" + id,
-          icon(id === "ask" || id === "replied" ? "message" : id === "active" ? "clock" : "todo"), label), ...section.map(taskRow));
+          icon(id === "ask" || id === "replied" ? "message" : id === "active" ? "clock" : "todo"), label),
+          ...section.map(({ task, work }) => task ? taskRow(task, work) : homeRow(work)));
+      }
+      if (home?.more && category !== "done") {
+        const more = link(t("Load older work", "加载更早的工作"), () => api.homeActivity.older(ctx), "history");
+        more.setAttribute("data-mta-branch", "home-older");
+        more.disabled = !!home.busy;
+        content.append(more);
       }
       if (category === "done") {
         footer.append(button(t("Archived tasks", "已归档任务"), () => {
@@ -3053,8 +3238,13 @@ function createPanels(api) {
     }
   }
 
-  return { render, suspend, destroy, observe, memoryMenu, count: model.count, taskUnread: () => taskUnread.size > 0,
-    track: (message) => mounted?.track(message) };
+  function unreadTasks() {
+    if (taskUnread.size) return true;
+    const ctx = api.homeActivity && api.current();
+    return !!(ctx && api.homeActivity.inbox(ctx).unread.size);
+  }
+  return { render, suspend, destroy, observe, memoryMenu, count: model.count, taskUnread: unreadTasks,
+    track: (message) => mounted?.track(message), openWork: target => mounted?.openWork(target) };
 }
 
 module.exports = { createPanels, createPanelModel, panelCopy };

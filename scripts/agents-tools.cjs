@@ -7,7 +7,7 @@ const { execFileSync } = require("node:child_process");
 
 // Keep the executable out of the web root and all repositories. Staging
 // builds can target an isolated T3 home without touching the daily runtime.
-function prepareRuntime() {
+function prepareRuntime(source) {
   if (process.env.MY_T3_OUTPUT && !process.env.MY_T3_HOME) return null;
   const home = path.resolve(process.env.MY_T3_HOME || process.env.T3CODE_HOME || path.join(os.homedir(), ".t3"));
   const id = path.join(home, "userdata", "environment-id");
@@ -22,10 +22,19 @@ function prepareRuntime() {
     { windowsHide: true, stdio: "pipe" });
   const base = path.join(home, "my-t3-frontend");
   const entry = path.join(base, "runtime", "tools", "server.cjs");
+  const bin = source && path.resolve(source, "..", "bin.mjs");
+  const pkg = source && path.resolve(source, "../../../..", "package.json");
+  const version = pkg && fs.existsSync(pkg) && JSON.parse(fs.readFileSync(pkg, "utf8")).version;
+  const cli = process.versions.electron && bin && fs.existsSync(bin) ? { exe: process.execPath, bin } : undefined;
   return {
-    manifest: { command, entry, environment },
+    manifest: { command, entry, environment, version, cli },
     install() {
-      for (const file of ["agents/memory", "agents/journal", "tools/session", "tools/linked-skills", "tools/lookup", "tools/task-store", "tools/tasks", "tools/server"]) {
+      for (const file of ["agents/memory", "agents/journal", "tools/session", "tools/linked-skills", "tools/lookup", "tools/task-store", "tools/tasks",
+        "agents/skills", "tools/home", "tools/home-store", "tools/home-scope", "tools/home-runner", "tools/server",
+        "tools/home-desk", "tools/home-flow", "tools/home-readers", "tools/home-native", "tools/home-provider",
+        ...(["gitlab", "home-credentials", "home-review"].every(name =>
+          fs.existsSync(path.join(__dirname, "..", "src", "tools", name + ".cjs"))) ?
+          ["tools/gitlab", "tools/home-credentials", "tools/home-review"] : [])]) {
         const from = path.join(__dirname, "..", "src", file + ".cjs");
         const to = path.join(base, "runtime", file + ".cjs");
         fs.mkdirSync(path.dirname(to), { recursive: true });
@@ -48,14 +57,14 @@ function patchLaunch(js, one) {
   const [reuse] = one(js, new RegExp("\\.launchThread,\\{commandId:" + command + ",creationSource:" + input +
     "\\.creationSource\\?\\?\\x60web\\x60,threadId:" + input + "\\.threadId,\\.\\.\\." + draft + "===void 0\\?\\{reuseExistingThread:!0\\}", "g"), "reuse blank draft");
   const claim =
-    "if(" + draft + "&&" + input + ".myT3AgentTools){const d=" + draft + ",v=" + input + ";" +
+    "if(" + draft + "&&(" + input + ".myT3AgentTools||" + input + ".myT3ReviewTools)){const d=" + draft + ",v=" + input + ";" +
     "yield*" + dispatch + "({type:'thread.create',commandId:'mta-create-'+v.threadId," +
     "createdBy:'user',creationSource:v.creationSource??'web',threadId:v.threadId,projectId:d.projectId," +
     "title:v.titleSeed??d.title,modelSelection:v.modelSelection??d.modelSelection,runtimeMode:v.runtimeMode," +
     "interactionMode:v.interactionMode,branch:d.branch??null,worktreePath:d.worktreePath??null," +
-    "...(d.group?{group:d.group}:{}),toolOverrides:{mcpServers:{my_t3_agents:true}}});}";
+    "...(d.group?{group:d.group}:{}),toolOverrides:{mcpServers:v.myT3ReviewTools??{my_t3_agents:true}}});}";
   return js.replace(start, () => start + claim).replace(reuse,
-    () => reuse.replace("..." + draft + "===void 0?", "...(" + draft + "===void 0||" + input + ".myT3AgentTools)?"));
+    () => reuse.replace("..." + draft + "===void 0?", "...(" + draft + "===void 0||" + input + ".myT3AgentTools||" + input + ".myT3ReviewTools)?"));
 }
 
 function bindTools(js, one) {

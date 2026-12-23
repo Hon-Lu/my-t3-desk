@@ -22,7 +22,7 @@ function memoryFolders(root, tracked, excluded = []) {
 
 // Kept self-contained so the build can embed it in T3's existing frontend bundle.
 // No persistent store, shell, provider calls or writes. Never treat a memory as a command.
-async function readMemories({ provider, sources, excludedFolders = [], home, readFile, listEntries, signal, codexVersion, maxClaudeNotes = 256 }) {
+async function readMemories({ provider, sources, excludedFolders = [], home, readFile, listEntries, signal = undefined, codexVersion, maxClaudeNotes = 256, reusableNotes = undefined }) {
   const rows = sources.map(({ name, path }) => ({ name, path, entries: [] }));
   if (!rows.length) return rows;
   const unavailable = "Could not read native memory.";
@@ -91,7 +91,7 @@ async function readMemories({ provider, sources, excludedFolders = [], home, rea
     const updatedAt = stamp(field("modified") || field("updated_at")) || createdAt;
     return {
       id: path, path, title: shorten(title || path.split("/").pop()), body: body || title,
-      updatedAt, ...(createdAt ? { createdAt } : {}),
+      updatedAt, sourceLength: text.length, ...(createdAt ? { createdAt } : {}),
     };
   }
 
@@ -155,11 +155,13 @@ async function readMemories({ provider, sources, excludedFolders = [], home, rea
     await each(jobs, async ({ row, path }) => {
       if (remaining <= 0) { row.error = partial; return; }
       try {
-        const text = await read(row, path);
-        if (!text) return;
-        remaining -= text.length;
+        // Reuse only a file still present in this provider's fresh listing.
+        const prior = reusableNotes?.get(path);
+        const text = prior ? null : await read(row, path);
+        if (!prior && !text) return;
+        remaining -= prior?.sourceLength ?? text.length;
         if (remaining < 0) { row.error = partial; return; }
-        row.entries.push(note(text, path));
+        row.entries.push(prior || note(text, path));
       } catch {
         check();
         row.error = partial;
@@ -246,7 +248,8 @@ async function readMemories({ provider, sources, excludedFolders = [], home, rea
       }
       const heading = line.match(/^## Task\s+(\d+):\s*(.+)$/i);
       if (heading) {
-        task = { title: heading[2], number: heading[1], line: i + 1, seq: 0, time: 0 };
+        task = { title: heading[2], number: heading[1], line: i + 1, seq: 0, time: 0,
+          row: undefined, notes: undefined, key: undefined };
         tasks.set(heading[1], task);
         section = "";
         continue;

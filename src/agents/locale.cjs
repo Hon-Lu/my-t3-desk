@@ -7,7 +7,20 @@ function language(tag) {
 }
 
 const zh = {
-  Agents: "智能体",
+  "New Home Agent": "新建 Home Agent",
+  "Go to Home Agent": "前往 Home Agent",
+  "Home Agent settings": "Home Agent 设置",
+  "Remove Home Agent": "移除 Home Agent",
+  "Home activity": "Home 活动",
+  "New topic": "另开话题",
+  "Back to project chat": "返回项目对话",
+  "Start main chat": "新建主对话",
+  "Close main chat": "关闭主对话",
+  "Closed chats": "已关闭的对话",
+  "Archived chats…": "已归档的对话…",
+  "Expand Homes": "展开 Home 列表",
+  "Collapse Homes": "收起 Home 列表",
+  "Home only": "仅限 Home",
   "New agent": "新建智能体",
   "New chat": "新对话",
   Draft: "草稿",
@@ -35,7 +48,6 @@ const zh = {
   'Delete draft "{title}"?': '要删除草稿“{title}”吗？',
   'Delete thread "{title}"?\nThis permanently clears conversation history for this thread.':
     '要删除对话“{title}”吗？\n这会永久清除该对话的历史记录。',
-  "Remove from Agents": "移除智能体",
   "The agent will leave this sidebar. Its T3 project, chats and files will stay in place.":
     "移除后，T3 项目、对话和文件将保留。",
   "Track as task": "跟踪为任务",
@@ -87,7 +99,7 @@ const zh = {
 
 function translate(text, locale) {
   if (locale !== "zh") return text;
-  if (text?.startsWith("Agent created. ")) return "智能体已创建。" + translate(text.slice(15), locale);
+  if (text?.startsWith("Home Agent created. ")) return "Home Agent 已创建。" + translate(text.slice(20), locale);
   return Object.hasOwn(zh, text) ? zh[text] : text;
 }
 module.exports = { language, translate };

@@ -47,7 +47,7 @@ if (!html.includes("<head>") || !html.includes("</head>") || !html.includes("t3c
 
 // Validate all client hooks before touching the active desktop frontend.
 const css = fs.readFileSync(path.join(root, "src", "codex.css"), "utf8");
-const runtime = prepareRuntime();
+const runtime = prepareRuntime(source);
 const agents = prepareAgents(source, runtime?.manifest);
 // A second writer would silently replace the first, even if both patches passed.
 const patches = new Map();

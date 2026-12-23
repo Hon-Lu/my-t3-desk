@@ -140,14 +140,20 @@ test("setup dialog localizes controls, previews and accessible names without tra
   const create = setupTemplate(false, projects, zh);
   const edit = setupTemplate(true, projects, zh);
   assert.equal(setupTemplate(false, projects, setupLanguage("unknown")), english);
-  assert.match(english, /What it’s for/);
-  assert.match(english, /Create agent/);
+  assert.match(english, /Instructions/);
+  assert.match(english, /New Home Agent/);
+  assert.match(english, /Create Home Agent/);
+  assert.match(english, /Personal or Work/);
+  assert.match(english, /I’ve reviewed the existing T3 project links/);
+  assert.match(english, /type="checkbox" id="mta-allow-links"/);
   assert.match(english, /Default provider/);
   assert.doesNotMatch(english, /Default model/);
   assert.doesNotMatch(english, /\p{Script=Han}/u);
-  assert.match(create, /新建智能体/);
-  assert.match(create, /创建智能体/);
-  assert.match(edit, /智能体设置/);
+  assert.match(create, /新建 Home Agent/);
+  assert.match(create, /创建 Home Agent/);
+  assert.match(edit, /Home Agent 设置/);
+  assert.match(create, /指令/);
+  assert.match(create, /个人或公司/);
   assert.match(edit, /保存更改/);
   assert.match(create, /aria-label="头像"/);
   assert.match(create, /title="星夜法师"/);
@@ -157,7 +163,7 @@ test("setup dialog localizes controls, previews and accessible names without tra
   assert.match(create, /默认提供商/);
   assert.doesNotMatch(create, /默认模型/);
   assert.match(create, /New agent &lt;test&gt; · D:\/Code\/Project notes/);
-  assert.doesNotMatch(create, /Agent name|What it’s for|Available projects|New chat|Linked projects|Show paths|Draft/);
+  assert.doesNotMatch(create, /Home name|Instructions|Available projects|New chat|Linked projects|Show paths|Draft/);
 });
 
 test("linked projects and provider choices share a single list only when supported", () => {
@@ -271,7 +277,8 @@ test("sidebar preview distinguishes a new agent's main draft from the real chat 
   assert.match(folded, /mta-signals">2</);
   assert.doesNotMatch(folded, /mta-chats/);
   const zh = sidebarPreview(api, setupLanguage("zh"), { ...data, name: "", count: 2 }, null, []);
-  assert.match(zh, /新建智能体.*2 个项目/);
+  assert.match(zh, /新建 Home Agent.*2 个项目/);
+  assert.match(sidebarPreview(api, t, { ...data, count: 0 }, null, []), /Home only/);
   assert.match(zh, /新对话.*主对话.*草稿/);
 });
 

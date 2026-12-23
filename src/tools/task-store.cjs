@@ -9,7 +9,7 @@ const { acceptedAt, archived, retention, replayTasks, validTask, recentStops, sh
 
 const sum = bytes => createHash("sha256").update(bytes).digest("hex");
 const pack = value => gzipSync(JSON.stringify(value), { level: 6 });
-const unpack = bytes => JSON.parse(gunzipSync(bytes));
+const unpack = bytes => JSON.parse(gunzipSync(bytes).toString("utf8"));
 const batchSize = 64;
 
 // Only this Agent's local data directory is writable. This database is separate
@@ -352,7 +352,8 @@ function taskStore(root) {
     } finally { db.close(); }
   }
 
-  function select({ id, thread, title, mode = "open", query, offset = 0, limit = 8, reply }, now) {
+  function select({ id = undefined, thread, title = undefined, mode = "open", query = undefined,
+    offset = 0, limit = 8, reply = undefined }, now) {
     return access((db, small, clock) => {
       const cutoff = clock - retention;
       const scoped = t => (!thread || t.threadId === thread) && (!id || t.id === id) &&

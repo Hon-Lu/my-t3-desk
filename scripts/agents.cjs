@@ -240,18 +240,18 @@ function patchDraft(js) {
 function prepareAgents(source, runtime) {
   const dir = path.join(__dirname, "..", "src", "agents");
   const read = (name) => fs.readFileSync(path.join(dir, name), "utf8");
-  const modules = ["locale", "data", "sidebar", "skills", "setup", "memory", "journal", "workflow", "bridge", "activity", "trial", "replies", "panels", "surfaces", "app"].map(
+  const modules = ["locale", "data", "sidebar", "skills", "setup", "memory", "journal", "workflow", "bridge", "activity", "trial", "replies", "panels", "surfaces", "controls", "dispatch", "home", "app"].map(
     (name) =>
       "const " +
       name +
       "=(()=>{const module={exports:{}};\n" +
-      read(name + ".cjs") +
+      read((name === "dispatch" ? "home-runtime" : name === "controls" ? "home-native" : name) + ".cjs") +
       "\nreturn module.exports})();"
   );
   const bundle =
     "native=>{\n" +
     modules.join("\n") +
-    "\nreturn app.install(native,{...locale,...data,...sidebar,...skills,...setup,...memory,...journal,...workflow,...bridge,...activity,...trial,...replies,...panels,...surfaces})}";
+    "\nreturn app.install(native,{...locale,...data,...sidebar,...skills,...setup,...memory,...journal,...workflow,...bridge,...activity,...trial,...replies,...panels,...surfaces,...controls,...dispatch,...home})}";
   const assets = fs.readdirSync(path.join(source, "assets"));
   // Use the same driver fallback as getDefaultProviderInstanceModel while
   // an enabled provider is still loading its model catalog.
@@ -282,7 +282,7 @@ function prepareAgents(source, runtime) {
       js: patch(fs.readFileSync(path.join(source, name), "utf8"), bundle, { codex, claude, runtime }),
     };
   });
-  return { patches, css: ["app.css", "setup.css", "panels.css"].map(read).join("\n") };
+  return { patches, css: ["app.css", "setup.css", "panels.css", "home.css"].map(read).join("\n") };
 }
 
 module.exports = { prepareAgents, patchChatView, patchDraft, patchMain, sidebarActions, subagentImports };

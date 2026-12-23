@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { createData, sameFolders, selectedModel, memoryHome } = require("../src/agents/data.cjs");
 const { chatMenuItems, groupedChatKeys } = require("../src/agents/app.cjs");
+const { taskKey } = require("../src/agents/journal.cjs");
 const { language, translate } = require("../src/agents/locale.cjs");
 const { patchDraft, patchMain, sidebarActions } = require("./agents.cjs");
 
@@ -150,7 +151,7 @@ function fixture(t) {
       const value = {
         contents: state.contents,
         exists: state.contents !== null,
-        readOnly: state.readOnly,
+        readOnly: state.fileReadOnly,
       };
       state.afterRead?.(req);
       return { _tag: "Success", value };
@@ -197,11 +198,89 @@ function fixture(t) {
     avatar: 1,
   };
   return {
-    ...{ api, input, ui, catalog, composer, connect },
+    ...{ api, input, ui, catalog, composer, connect, registry },
     state,
     register: (data = {}) => api.save({ ...input, ...data }),
   };
 }
+
+test("memory refresh hints are scoped to completed file changes in the active provider run", t => {
+  const { api, ui, registry } = fixture(t);
+  const observed = [];
+  let signal, items = [];
+  registry.get = atom => {
+    assert.equal(atom, "thread");
+    return { projection: { turnItems: items } };
+  };
+  registry.subscribe = (atom, fn) => {
+    assert.equal(atom, "thread");
+    signal = fn;
+    return () => { signal = null; };
+  };
+  const start = provider => api.watchMemoryWrites({ id: "chat", provider, latestRun: { runId: "current" } },
+    keys => observed.push(keys));
+  const stop = start("claude");
+  const write = { id: "note", type: "file_change", status: "completed", runId: "current",
+    fileName: "D:\\Agent\\.claude\\projects\\C--Example\\memory\\One.md" };
+  const patch = { ...write, fileName: "README.md", id: "patch",
+    changes: [{ path: "/custom/memories_v2/extensions/ad_hoc/notes/two.md" }] };
+  items = [patch, { ...write, runId: "old" }, { ...write, status: "failed" }, { ...write, status: "running" },
+    { ...write, id: "repo", fileName: "D:/Home/memory.md" }];
+  signal();
+  assert.equal(observed.length, 0);
+  items = [...items, write];
+  signal();
+  items = [...items, { type: "assistant_message", text: write.fileName }];
+  signal();
+  assert.deepEqual(observed, [["projects/c--example/memory/one.md"]]);
+  stop();
+  assert.equal(signal, null);
+  items = [write, patch];
+  const detach = start("codex");
+  assert.deepEqual(observed.at(-1), ["memories_v2/extensions/ad_hoc/notes/two.md"]);
+  ui.environmentId = "peer";
+  items = [{ ...write, fileName: "~/.codex/memories/MEMORY.md" }];
+  signal();
+  assert.equal(observed.length, 2);
+  detach();
+});
+
+test("Claude refreshes reuse only notes still listed and invalidate edited path aliases", async t => {
+  const { api, state, register } = fixture(t);
+  const { readMemories } = require("../src/agents/memory.cjs");
+  await register();
+  const files = new Map([["a.md", "One"], ["b.md", "Two"], ["c.md", "Three"]]);
+  const reads = [];
+  const scan = async probe => {
+    await api.memories(undefined, api.current(), probe);
+    return readMemories({
+      ...state.readOptions,
+      listEntries: async () => ({ entries: [...files.keys()].map(path => ({ path, kind: "file" })) }),
+      readFile: async ({ relativePath }) => {
+        assert.ok(relativePath.startsWith("~/.claude/projects/C--app/memory/"));
+        const name = relativePath.split("/").at(-1);
+        reads.push(name);
+        return { contents: files.get(name) };
+      },
+    });
+  };
+  const previous = await scan();
+  assert.equal(reads.length, 3);
+  reads.length = 0;
+  const reused = await scan({ previous, changed: new Set() });
+  assert.deepEqual(reads, []);
+  assert.deepEqual(reused, previous);
+  files.delete("c.md");
+  files.set("d.md", "Four");
+  files.set("a.md", "Edited");
+  const result = await scan({ previous, changed: new Set(["projects/c--app/memory/a.md"]) });
+  assert.deepEqual(reads.sort(), ["a.md", "d.md"]);
+  assert.deepEqual(result[0].entries.map(e => e.body).sort(), ["Edited", "Four", "Two"]);
+  files.set("b.md", "Silent edit");
+  reads.length = 0;
+  assert.ok((await scan())[0].entries.some(entry => entry.body === "Silent edit"));
+  assert.equal(reads.length, 3);
+});
 
 test("T3 catalogs select only English or Simplified Chinese and keep external text intact", () => {
   for (const tag of ["zh", "zh-CN", "zh-Hans", "zh-Hans-SG"]) assert.equal(language(tag), "zh");
@@ -249,7 +328,7 @@ test("agent saves retire the former tools setting and preserve existing chats an
   assert.deepEqual(state.writes, []);
 });
 
-test("discoveries follow T3 live, while opt-outs survive reconnects and never untrack anything", async t => {
+test("legacy agents keep live discovery, opt-outs and native links across reconnects", async t => {
   const { state, register, api, catalog, connect } = fixture(t);
   const one = { name: "OneId", path: "C:\\app\\OneID", discovered: true };
   const two = { name: "Backend", path: "C:/app/services/backend", discovered: true };
@@ -257,6 +336,9 @@ test("discoveries follow T3 live, while opt-outs survive reconnects and never un
   const manual = { originalFolders: [external], folders: [external] };
   state.project.trackedFolders = [one, external];
   await register(manual);
+  // The old index only has an exclusion list. No startup migration or new identity.
+  const [{ includedFolders, ...legacy }] = api.store("index:local");
+  api.store("index:local", [legacy]);
   const { id } = api.agents()[0];
   catalog.settings.providerInstances = { claudeAgent: { config: { homePath: "C:\\Claude Work" } } };
   const sources = async client => {
@@ -281,6 +363,58 @@ test("discoveries follow T3 live, while opt-outs survive reconnects and never un
   assert.deepEqual(state.writes[0].input.trackedFolders, [external, { name: "Next", path: "D:\\next" }]);
 });
 
+test("legacy Auto projects switch to explicit dispatch consent only after a reviewed save", async t => {
+  const { api, state, register } = fixture(t);
+  const a = { name: "Team", path: "C:/app/team", discovered: true };
+  const b = { name: "Other", path: "C:/app/other", discovered: true };
+  state.project.trackedFolders = [a];
+  await register();
+  const [{ includedFolders, ...legacy }] = api.store("index:local");
+  api.store("index:local", [legacy]);
+  const { id, chats } = api.agents()[0];
+  await register({ id, originalExcludedFolders: [] });
+  assert.equal(api.agents()[0].includedFolders, undefined);
+  const approved = { id, originalExcludedFolders: [], originalIncludedFolders: null, includedFolders: [a.path] };
+  await register(approved);
+  state.project.trackedFolders.push(b);
+  const [updated] = api.agents();
+  assert.equal(updated.id, id);
+  assert.deepEqual(updated.chats, chats);
+  assert.deepEqual(updated.includedFolders, ["c:/app/team"]);
+  assert.deepEqual(updated.excludedFolders, ["c:/app/other"]);
+  await assert.rejects(register(approved), /Linked folders/);
+});
+
+test("new Homes opt in by path, including discoveries added during and after setup", async t => {
+  const { api, state, register, connect } = fixture(t);
+  const a = { name: "Personal", path: "C:\\app\\Personal", discovered: true };
+  const b = { name: "Work", path: "C:\\app\\Work", discovered: true };
+  state.project.trackedFolders = [a];
+  await register();
+  const [home] = api.agents();
+  assert.deepEqual(home.includedFolders, []);
+  assert.deepEqual(home.folders, []);
+  assert.deepEqual(home.excludedFolders, ["c:/app/personal"]);
+  state.project.trackedFolders.push(b);
+  const fresh = connect();
+  await fresh.memories();
+  assert.deepEqual(state.readOptions.sources.map(s => s.name), ["Release"]);
+  assert.deepEqual(state.readOptions.excludedFolders, ["c:/app/personal", "c:/app/work"]);
+  assert.deepEqual(fresh.projects()[0].folders, [a, b]);
+
+  const edit = { id: home.id, originalIncludedFolders: [], includedFolders: ["C:/APP/personal/"],
+    excludedFolders: ["c:/app/work"] };
+  await register(edit);
+  assert.deepEqual(fresh.current().agent.folders, [a]);
+  assert.equal(fresh.current().agent.id, home.id);
+  assert.deepEqual(fresh.current().agent.chats, home.chats);
+  await assert.rejects(register({ ...edit, includedFolders: [] }), /Linked folders/);
+  await register({ ...edit, originalIncludedFolders: ["c:/app/personal"], includedFolders: [],
+    excludedFolders: ["c:/app/personal", "c:/app/work"] });
+  assert.deepEqual(fresh.current().agent.folders, []);
+  assert.deepEqual(state.writes, []);
+});
+
 test("T3 can discover a requested child while creating a new home", async t => {
   const { state, register, api } = fixture(t);
   state.contents = null;
@@ -293,7 +427,8 @@ test("T3 can discover a requested child while creating a new home", async t => {
   };
   await register({ projectId: null, path: "C:/new", original: null, instructions: "# Release",
     folders: [{ name: "API alias", path: "C:/new/api" }] });
-  assert.deepEqual(api.current().agent.folders.map(f => f.name), ["API", "Docs"]);
+  assert.deepEqual(api.current().agent.folders.map(f => f.name), ["API"]);
+  assert.deepEqual(api.current().agent.excludedFolders, ["c:/new/docs"]);
   assert.deepEqual(state.writes.map(w => w.op), ["create", "write"]);
 });
 
@@ -331,8 +466,11 @@ test("a concurrent save, dirty native editor, or read-only link prevents side ef
   state.optimistic = { saved: false };
   await assert.rejects(register(), /pending edits/);
   state.optimistic = null;
-  state.readOnly = true;
+  state.fileReadOnly = true;
   await assert.rejects(register(), /safely loaded/);
+  state.fileReadOnly = false;
+  state.readOnly = true;
+  await assert.rejects(register(), /unavailable/);
   assert.deepEqual(state.writes, []);
 });
 
@@ -364,6 +502,24 @@ test("re-check disk between a tracked-folder update and a file write", async (t)
     state.writes.map((w) => w.op),
     ["update"]
   );
+});
+
+test("a reused ordinary draft or a draft from a different project never joins the Home", async t => {
+  const { api, state, ui, composer, register } = fixture(t);
+  await register();
+  const { agent } = api.current();
+  state.drafts.ordinary = { threadId: "ordinary", environmentId: "local", projectId: agent.projectId };
+  state.models.ordinary = { prompt: "Keep this text", activeProvider: "work" };
+  composer.draftThreadsByThreadKey = state.drafts;
+  ui.start = async () => ({ threadId: "ordinary", draftId: "ordinary" });
+  await assert.rejects(api.newChat(agent.id), /new draft/);
+  ui.start = async () => {
+    state.drafts.another = { threadId: "another", environmentId: "local", projectId: "other" };
+    return { threadId: "another", draftId: "another" };
+  };
+  await assert.rejects(api.newChat(agent.id), /new draft/);
+  assert.deepEqual(api.current().agent.chats, ["t1"]);
+  assert.deepEqual(state.models.ordinary, { prompt: "Keep this text", activeProvider: "work" });
 });
 
 test("separate drafts keep their provider and prompt. Main never transfers existing work", async (t) => {
@@ -455,11 +611,13 @@ test("chat menus match T3 actions, language and the delete confirmation setting"
   assert.deepEqual(saved.map((i) => i.label), ["Make main", "Archive", "Delete…"]);
   assert.deepEqual(saved.map((i) => translate(i.label, "zh")), ["设为主对话", "归档", "删除…"]);
   const shortcuts = [{ id: "pin" }, { id: "unread" }];
-  assert.deepEqual(chatMenuItems({}, true, true, shortcuts).map(i => i.id), ["pin", "unread"]);
+  assert.deepEqual(chatMenuItems({}, true, true, shortcuts).map(i => i.id), ["pin", "unread", "close", "archive"]);
   assert.deepEqual(chatMenuItems({}, true, false, shortcuts).map(i => i.id),
     ["pin", "unread", "main", "archive", "delete"]);
-  assert.deepEqual(chatMenuItems({}, true, true), []);
-  assert.deepEqual(chatMenuItems({ draftId: "d1" }, true, true), []);
+  assert.deepEqual(chatMenuItems({ canClose: false, canArchive: false }, true, true)
+    .filter(i => i.disabled).map(i => i.id), ["close", "archive"]);
+  assert.deepEqual(chatMenuItems({ draftId: "d1", canClose: true }, true, true)
+    .map(i => translate(i.label, "zh")), ["关闭主对话"]);
   assert.equal(draft.at(-1).destructive, true);
   assert.equal(saved.at(-1).destructive, true);
   const locked = chatMenuItems({ canArchive: false, canDelete: false }, false);
@@ -513,6 +671,125 @@ test("archive keeps membership across unloaded shells, reload, unarchive and mai
   assert.equal(fresh.current().agent.main, "t3");
   assert.equal(fresh.current().thread.draftId, null);
   assert.equal(state.opened.length, 3);
+});
+
+test("closing the main draft preserves its composer, tasks and identity across reopen", async t => {
+  const { api, agent, state, connect } = await chatPair(t, false);
+  await api.openThread("t1");
+  await api.reference("Keep this draft");
+  const before = api.current();
+  const record = { threadId: "t1", reply: "Keep this report" };
+  const tasks = taskKey(agent.id, agent.environmentId);
+  api.store(tasks, [record]);
+  await api.closeChat(agent, before.thread, "close");
+  const fresh = connect();
+  assert.equal(fresh.activeId(), "t3");
+  assert.equal(fresh.current().agent.main, "t3");
+  assert.deepEqual(fresh.current().agent.chats, ["t1", "t2", "t3"]);
+  assert.deepEqual(fresh.current().agent.closedChats, ["t1"]);
+  assert.equal(state.opened[2].options.replace, true);
+  assert.equal(state.models.d3.prompt, undefined);
+  assert.deepEqual(state.actions, []);
+  await fresh.openThread("t1");
+  assert.equal(fresh.current().agent.main, "t3");
+  assert.equal(fresh.current().thread.title, "Keep this draft");
+  assert.deepEqual(fresh.current().agent.closedChats, []);
+  assert.deepEqual(fresh.store(tasks), [record]);
+  fresh.makeMain(fresh.current().agent, "t1");
+  await fresh.openAgent(agent.id);
+  assert.equal(fresh.activeId(), "t1");
+});
+
+test("archiving main rechecks confirmation, creates a fresh main and leaves history recoverable", async t => {
+  const { api, state, agent, row, ui, connect } = await chatPair(t);
+  api.makeMain(agent, row.id);
+  const ctx = api.current();
+  const tasks = taskKey(agent.id, agent.environmentId);
+  const original = [{ id: "task", threadId: row.id, reply: "Keep this report" }];
+  api.store(tasks, original);
+  ui.confirmArchive = true;
+  state.onConfirm = () => false;
+  await api.closeChat(ctx.agent, ctx.thread, "archive");
+  assert.equal(api.activeId(), "t2");
+  assert.equal(state.opened.length, 2);
+  state.onConfirm = () => { state.readOnly = true; return true; };
+  await assert.rejects(api.closeChat(ctx.agent, ctx.thread, "archive"), /unavailable/);
+  assert.deepEqual(state.actions, []);
+  state.readOnly = false;
+  state.onConfirm = () => true;
+  await api.closeChat(ctx.agent, ctx.thread, "archive");
+  assert.deepEqual(state.actions, [["archive", { environmentId: "local", threadId: "t2" }]]);
+  assert.equal(api.activeId(), "t3");
+  assert.equal(api.current().agent.main, "t3");
+  assert.deepEqual(api.current().threads.map(r => r.id), ["t3", "t1"]);
+  row.archivedAt = null;
+  const fresh = connect();
+  await fresh.openThread("t2");
+  assert.equal(fresh.current().agent.id, agent.id);
+  assert.equal(fresh.current().agent.main, "t3");
+  assert.equal(fresh.current().thread.title, "Release");
+  assert.deepEqual(fresh.store(tasks), original);
+  const routes = [];
+  ui.router.navigate = async route => routes.push(route);
+  await fresh.openArchive();
+  assert.deepEqual(routes, [{ to: "/settings/archived" }]);
+});
+
+test("closing a background main never changes focus or adopts an unrelated topic", async t => {
+  const { api, agent, thread, state } = await chatPair(t);
+  const main = api.current().threads[0];
+  await api.closeChat(agent, main, "close");
+  assert.equal(api.activeId(), thread.id);
+  assert.equal(api.current().agent.main, null);
+  assert.equal(state.opened.length, 2);
+  await api.openAgent(agent.id);
+  assert.equal(api.activeId(), "t3");
+  assert.equal(api.current().agent.main, "t3");
+  state.drafts.d3.promotedTo = "t3";
+  await assert.rejects(api.openAgent(agent.id), /changed/);
+  assert.equal(state.opened.length, 3);
+  delete state.drafts.d3;
+  await api.openAgent(agent.id);
+  assert.equal(api.current().agent.main, "t4");
+});
+
+test("busy or read-only Homes cannot lose their main or dispatch any side effects", async t => {
+  const { api, agent, row, state } = await chatPair(t);
+  api.makeMain(agent, row.id);
+  const ctx = api.current();
+  for (const patch of [{ runtime: { status: "running" } }, { latestRun: { status: "running" } },
+    { hasPendingApprovals: true }, { hasPendingUserInput: true }, { pendingSubagentRequest: "approval" }]) {
+    Object.assign(row, patch);
+    await assert.rejects(api.closeChat(ctx.agent, ctx.thread, "close"), /unavailable/);
+    await assert.rejects(api.closeChat(ctx.agent, ctx.thread, "archive"), /unavailable/);
+    delete row[Object.keys(patch)[0]];
+  }
+  state.readOnly = true;
+  await assert.rejects(api.newChat(agent.id), /unavailable/);
+  await assert.rejects(api.closeChat(ctx.agent, ctx.thread, "close"), /unavailable/);
+  assert.throws(() => api.makeMain(agent, "t1"), /unavailable/);
+  await api.openThread("t1");
+  await api.openAgent(agent.id);
+  assert.equal(api.activeId(), "t2");
+  assert.equal(state.opened.length, 2);
+  assert.deepEqual(state.actions, []);
+});
+
+test("a failed archive or failed draft creation keeps the old main and its route", async t => {
+  const { api, state, agent, row, ui } = await chatPair(t);
+  api.makeMain(agent, row.id);
+  const ctx = api.current(), start = ui.start;
+  ui.start = async () => null;
+  await assert.rejects(api.closeChat(ctx.agent, ctx.thread, "archive"), /new draft/);
+  assert.equal(api.activeId(), row.id);
+  assert.deepEqual(state.actions, []);
+  ui.start = start;
+  state.failure = new Error("server offline");
+  await assert.rejects(api.closeChat(ctx.agent, ctx.thread, "archive"), /server offline/);
+  assert.equal(api.activeId(), row.id);
+  assert.equal(api.current().agent.main, row.id);
+  assert.ok(api.current().agent.chats.includes(row.id));
+  assert.equal(api.current().agent.closedChats, undefined);
 });
 
 test("Delete discards only the selected unsent draft and native Undo restores that draft", async (t) => {

@@ -23,9 +23,10 @@ function createSurfaceState(api, native, panels) {
         scopeOf(api.current()) !== mounted.key) return;
     panels.render(mounted.node, mounted.kind, desk.reading);
     if (bookmark && mounted.kind === "tasks") {
-      const message = bookmark;
+      const { message, work } = bookmark;
       bookmark = null;
-      panels.track(message);
+      if (work) panels.openWork(work);
+      else panels.track(message);
     }
   }
   function mount(view) {
@@ -104,14 +105,14 @@ function createSurfaceState(api, native, panels) {
     display();
   }
 
-  function show(kind, message, expected) {
+  function show(kind, message, expected, work) {
     const ctx = api.current(), key = scopeOf(ctx);
     if (!ctx || (expected && key !== expected)) return;
     if (snapshot?.key !== key || snapshot.agent !== ctx.agent.id) sync(ctx);
     reader = kind === "instructions" ? key : null;
     if (!reader) desk.kind = kind;
     sync(ctx);
-    bookmark = message || null;
+    bookmark = message || work ? { message, work } : null;
     native.right.getState().show({ environmentId: ctx.environmentId, threadId: ctx.thread.id }, true);
     if (bookmark) display();
   }

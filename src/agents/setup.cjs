@@ -320,14 +320,14 @@ function sidebarPreview(api, t, { name, avatar: face, provider, count }, agent, 
   const row = agent ? chats.find((chat) => chat.id === agent.main) ?? chats[0]
     : { provider, title: t("New chat", "新对话"), draftId: true };
   const railIcon = (key) => api.railIcon?.(key).outerHTML ?? icon(key);
-  const summary = t(count + (count === 1 ? " project" : " projects"), count + " 个项目");
+  const summary = count ? t(count + (count === 1 ? " project" : " projects"), count + " 个项目") : t("Home only", "仅限 Home");
   const header = `<div class="mta-head">
     <div class="mta-btn mta-agent">
-      ${avatar(face)}<span class="mta-caption"><strong class="mta-clip">${esc(name || t("New agent", "新建智能体"))}</strong><small>${summary}</small></span>
+      ${avatar(face)}<span class="mta-caption"><strong class="mta-clip">${esc(name || t("New Home Agent", "新建 Home Agent"))}</strong><small>${summary}</small></span>
       ${agent?.fold ? api.signalSummary(chats)?.outerHTML ?? "" : ""}
-      <span class="mta-chevron${agent?.fold ? " -rotate-90" : ""}">${railIcon("down")}</span>
     </div>
     <span class="mta-btn mta-small">${railIcon("more")}</span>
+    <span class="mta-btn mta-small mta-fold"><span class="mta-chevron${agent?.fold ? " -rotate-90" : ""}">${railIcon("down")}</span></span>
   </div>`;
   if (agent?.fold || !row) return header;
   const current = !agent || api.activeId?.() === row.id;
@@ -380,21 +380,21 @@ function setupTemplate(edit, projects, t = setupLanguage("en"), railIcon, share 
   const providerIcon = (key) => key === "default" ? "" : railIcon?.(key).outerHTML ?? icon(key);
   const rich = globalThis.CSS?.supports?.("appearance", "base-select");
   return `
-    <header><h2 id="mta-setup-title">${edit ? t("Agent settings", "智能体设置") : t("New agent", "新建智能体")}</h2>
+    <header><h2 id="mta-setup-title">${edit ? t("Home Agent settings", "Home Agent 设置") : t("New Home Agent", "新建 Home Agent")}</h2>
       ${button("close", icon("x"), t("Close", "关闭"))}
     </header>
     <div class="mta-columns">
       <section>
-        <label for="mta-name">${t("Agent name", "智能体名称")}</label>
-        <input id="mta-name" autocomplete="off" required maxlength="45" placeholder="${t("e.g. Project Agent", "例如项目助手")}">
+        <label for="mta-name">${t("Home name", "Home 名称")}</label>
+        <input id="mta-name" autocomplete="off" required maxlength="45" placeholder="${t("e.g. Personal or Work", "例如个人或公司")}">
         <div role="group" class="mta-faces" aria-label="${t("Avatar", "头像")}">
           ${portraits.map(({ name, zhName }, i) => button("face-" + i, avatar(i), t(name, zhName))).join("")}
         </div>
         <div class="mta-bar">
-          <label for="mta-purpose">${t("What it’s for", "用途")}</label>
+          <label for="mta-purpose">${t("Instructions", "指令")}</label>
           ${button("notes", t("Project notes", "项目说明"))}
         </div>
-        <textarea id="mta-purpose" rows="3" placeholder="${t("Describe what this agent should do and how you like to work.", "说明这个智能体负责什么，以及你希望它如何配合你工作。")}"></textarea>
+        <textarea id="mta-purpose" rows="3" placeholder="${t("How should this Home Agent help across its chats?", "说明这个 Home Agent 在各个对话中应如何与你配合。")}"></textarea>
         <div id="mta-notes-box" hidden>
           <div class="mta-bar"><label for="mta-notes">${t("Project notes", "项目说明")}</label><small>Markdown</small></div>
           <textarea id="mta-notes" rows="4" placeholder="${t("Describe how the projects work together.", "说明各个项目之间的关系和协作方式。")}"></textarea>
@@ -445,14 +445,19 @@ function setupTemplate(edit, projects, t = setupLanguage("en"), railIcon, share 
           <input type="checkbox" id="mta-confirm"><span class="mta-check">${icon("check")}</span>
           ${t("Update the existing AGENTS.md", "更新现有的 AGENTS.md")}
         </label>
-        <div class="mta-bar"><span>${icon("folder")}${t("Folders from T3", "T3 提供的文件夹")}</span>${button("paths", t("Show paths", "显示路径"))}</div>
+        <div class="mta-bar"><span>${icon("folder")}${t("Home and linked projects", "Home 和关联项目")}</span>${button("paths", t("Show paths", "显示路径"))}</div>
         <div id="mta-folders"></div>
-        <p id="mta-folder-hint">${t("T3 supplies folder paths at runtime. Use project notes to explain how the projects work together.", "T3 会在运行时提供文件夹路径。你可以在项目说明里写明各项目之间的关系。")}</p>
+        <p id="mta-folder-hint">${t("Select projects to link to this Home. New chats start with a blank draft.", "选择要关联到此 Home 的项目。新对话会使用空白草稿。")}</p>
+        <label id="mta-link-consent" hidden>
+          <input type="checkbox" id="mta-allow-links"><span class="mta-check">${icon("check")}</span>
+          ${edit ? t("Allow dispatch to selected Auto projects. Ask before adding new discoveries.", "允許派工至已選的自動探索專案。日後的新專案須先勾選。") :
+            t("I’ve reviewed the existing T3 project links.", "我已确认现有的 T3 项目关联。")}
+        </label>
       </aside>
     </div>
     <footer>
       <span id="mta-message" role="status"></span>
-      ${button("cancel", t("Cancel", "取消"))}${button("save", edit ? t("Save changes", "保存更改") : t("Create agent", "创建智能体"))}
+      ${button("cancel", t("Cancel", "取消"))}${button("save", edit ? t("Save changes", "保存更改") : t("Create Home Agent", "创建 Home Agent"))}
     </footer>`;
 }
 
@@ -510,6 +515,7 @@ function createSetup(api) {
   let active, refresh;
   function open(agent = null) {
     if (active?.open) return;
+    if (api.canOperate?.() === false) return api.toast("This action is unavailable.");
     // The previous dialog's queued close event can leave its old title in the accessibility tree.
     active?.remove();
     const locale = api.locale?.();
@@ -531,10 +537,12 @@ function createSetup(api) {
     modal.setAttribute("aria-labelledby", "mta-setup-title");
     const share = api.skills?.available(agent);
     modal.innerHTML = setupTemplate(!!agent, projects, t, api.railIcon, share);
-    const get = (id) => modal.querySelector("#mta-" + id);
-    const action = (key) => modal.querySelector(`[data-mta-action="${key}"]`);
+    /** @typedef {HTMLElement & Partial<Pick<HTMLInputElement, "value"|"checked"|"disabled"|"readOnly">>} SetupField */
+    const get = (id) => /** @type {SetupField} */ (modal.querySelector("#mta-" + id));
+    const action = (key) => /** @type {HTMLButtonElement} */ (modal.querySelector(`[data-mta-action="${key}"]`));
     const name = get("name"), path = get("home"), purpose = get("purpose"), notes = get("notes");
     const confirm = get("confirm");
+    const allowLinks = get("allow-links");
     const folderHint = get("folder-hint").textContent;
     const notesButton = action("notes");
     notesButton.setAttribute("aria-controls", "mta-notes-box");
@@ -547,14 +555,21 @@ function createSetup(api) {
     if (!Number.isInteger(face) || !pictures[face]) face = 0;
     let provider = providers.includes(agent?.provider) ? agent.provider : "default";
     let project, existing = false, original = null, originals = [], folders = [], options = [];
-    let automatic = new Map(), excluded = new Set();
-    const selected = () => [...automatic.values()].filter(f => !excluded.has(pathKey(f.path))).concat(folders);
+    const optIn = !agent || Array.isArray(agent.includedFolders);
+    let automatic = new Map(), choices = new Set();
+    const selected = () => [...automatic.values()].filter(f => choices.has(pathKey(f.path)) === optIn).concat(folders);
     function updateAutomatic(source) {
       automatic = new Map((source?.folders ?? []).filter(f => f.discovered).map(f => [pathKey(f.path), f]));
+      for (const folder of folders) {
+        const path = pathKey(folder.path);
+        if (automatic.has(path)) optIn ? choices.add(path) : choices.delete(path);
+      }
       folders = folders.filter(f => !automatic.has(pathKey(f.path)));
-      get("folder-hint").textContent = automatic.size
-        ? t("Unchecking Auto also removes shared skills and memory access here. T3 still provides file access.",
-            "取消勾选自动项目也会移除共享技能和记忆查询。T3 仍提供文件访问权限。")
+      get("folder-hint").textContent = automatic.size && !optIn
+        ? t("Existing Auto projects keep memory access only. T3 still controls file access.",
+            "舊有自動探索專案保留記憶存取，尚未授權派工。檔案存取權仍由 T3 控制。")
+        : optIn ? t("Select projects to allow memory and task dispatch. T3 still controls file access.",
+            "勾選專案才會納入記憶並允許派工。檔案存取權仍由 T3 控制。")
         : folderHint;
     }
     let edited = false;
@@ -573,11 +588,19 @@ function createSetup(api) {
       return {
         id: agent?.id, name: name.value.trim(), avatar: face, provider, projectId: project?.id,
         environmentId: project?.environmentId ?? environmentId, path: project?.path ?? path.value.replaceAll("\\", "/").replace(/\/+$/, ""),
-        folders, originalFolders: originals, excludedFolders: [...excluded].sort(),
+        folders, originalFolders: originals,
+        ...(optIn ? { includedFolders: [...choices].sort(), originalIncludedFolders: agent?.includedFolders } :
+          automatic.size && allowLinks.checked ? {
+            includedFolders: [...automatic.keys()].filter(key => !choices.has(key)).sort(), originalIncludedFolders: null,
+          } : {}),
+        excludedFolders: (optIn ? [...automatic.keys()].filter(key => !choices.has(key)) : [...choices]).sort(),
         originalExcludedFolders: agent?.excludedFolders ?? [],
         purpose: purpose.value.trim(), notes: notes.value,
         original,
       };
+    }
+    function needsLinkReview() {
+      return !agent && existing && originals.length > 0;
     }
     function issue(d) {
       if (saving) return t("Saving…", "正在保存…");
@@ -622,7 +645,7 @@ function createSetup(api) {
     function preview() {
       const d = data();
       const error = issue(d);
-      const file = instructions(original, d.name ? d : { ...d, name: t("New agent", "新建智能体") });
+      const file = instructions(original, d.name ? d : { ...d, name: t("New Home Agent", "新建 Home Agent") });
       const changed = original !== null && file !== original;
       const status = get("status");
       const waiting = existing && !project;
@@ -649,8 +672,9 @@ function createSetup(api) {
       get("consent").hidden = !changed;
       const sections = readSections(original);
       const ambiguous = sections.notes?.duplicate || sections.purpose?.duplicate;
-      const warning = ambiguous ? t("Duplicate sections are read-only here. Edit them in Files.", "存在重复章节，在此处只能查看。请在文件面板中编辑。")
-        : changed ? t("Review the changes above before saving.", "请在保存前检查上面的更改。") : "";
+      const unlink = agent && api.homeActivity?.unlinkNotice?.(agent, links);
+      const warning = unlink || (ambiguous ? t("Duplicate sections are read-only here. Edit them in Files.", "存在重复章节，在此处只能查看。请在文件面板中编辑。")
+        : changed ? t("Review the changes above before saving.", "请在保存前检查上面的更改。") : "");
       get("warning").hidden = !warning;
       get("warning").textContent = warning;
       notes.disabled = !available || !!sections.notes?.duplicate;
@@ -665,14 +689,15 @@ function createSetup(api) {
         : existing ? t("Opens a blank chat.", "创建后将打开空白对话。")
         : t("Missing folders will be created automatically.", "不存在的文件夹将自动创建。");
       message.textContent = problem || (d.name || pending || saving ? error : "") || hint;
-      action("save").disabled = !!error || (changed && !confirm.checked);
+      get("link-consent").hidden = !needsLinkReview() && (optIn || !automatic.size);
+      action("save").disabled = !!error || (changed && !confirm.checked) || (needsLinkReview() && !allowLinks.checked);
     }
 
     // Keep edits isolated when switching homes. Late reads must not be able to
     // populate or authorize the wrong project after a selection change.
     async function chooseHome(reuse, next) {
       if (!pending && !readError && (!existing || project)) {
-        drafts.set(project?.id, { purpose: purpose.value, notes: notes.value, folders, excluded });
+        drafts.set(project?.id, { purpose: purpose.value, notes: notes.value, folders, choices });
       }
       const ticket = ++request;
       project = next;
@@ -685,7 +710,9 @@ function createSetup(api) {
       const fallback = drafts.get(undefined);
       folders = draft?.folders ?? mergeFolders(originals, fallback?.folders || [])
         .filter((f) => !project || pathKey(f.path) !== pathKey(project.path));
-      excluded = draft?.excluded ?? new Set((agent?.excludedFolders ?? []).map(pathKey));
+      const savedChoices = optIn ? agent?.includedFolders : agent?.excludedFolders;
+      choices = draft?.choices ?? new Set((savedChoices ?? []).map(pathKey));
+      allowLinks.checked = false;
       updateAutomatic(project);
       purpose.value = "";
       notes.value = "";
@@ -732,7 +759,11 @@ function createSetup(api) {
       if (selected().some((f) => pathKey(f.path) === pathKey(value))) throw new Error(t("This folder is already linked.", "此文件夹已关联。"));
       const known = projects.find((p) => pathKey(p.path) === pathKey(value));
       edited = true;
-      if (automatic.has(pathKey(value))) excluded.delete(pathKey(value));
+      allowLinks.checked = false;
+      if (automatic.has(pathKey(value))) {
+        if (optIn) choices.add(pathKey(value));
+        else choices.delete(pathKey(value));
+      }
       else folders = mergeFolders(folders, [known || { name: folderName(value), path: value }]);
       get("path").value = "";
       get("manual").hidden = true;
@@ -749,7 +780,8 @@ function createSetup(api) {
     async function save() {
       const d = data();
       const file = instructions(original, d);
-      if (issue(d) || (d.original !== null && d.original !== file && !confirm.checked)) return preview();
+      if (issue(d) || (d.original !== null && d.original !== file && !confirm.checked) ||
+          (needsLinkReview() && !allowLinks.checked)) return preview();
       if (project) {
         const latest = api.projects().find((p) => p.id === project.id && p.path === project.path);
         if (!latest || JSON.stringify(addedFolders(latest)) !== JSON.stringify(originals)) {
@@ -866,9 +898,11 @@ function createSetup(api) {
           const id = pathKey(target.path);
           // Relinking a folder must not silently restore a previous opt-in.
           for (const driver of skillProviders) shared?.delete(skillKey(target, driver));
+          allowLinks.checked = false;
           if (automatic.has(id)) {
-            if (!excluded.delete(id)) excluded.add(id);
+            if (!choices.delete(id)) choices.add(id);
           } else {
+            choices.delete(id);
             const kept = folders.filter((f) => pathKey(f.path) !== id);
             folders = kept.length === folders.length ? mergeFolders(kept, [target]) : kept;
           }
@@ -899,8 +933,8 @@ function createSetup(api) {
     });
     get("options").addEventListener("focusin", ({ target }) => {
       const previous = get("options").querySelector('button[tabindex="0"]');
-      if (previous) previous.tabIndex = -1;
-      target.tabIndex = 0;
+      if (previous instanceof HTMLElement) previous.tabIndex = -1;
+      if (target instanceof HTMLElement) target.tabIndex = 0;
     });
     modal.addEventListener("input", ({ target }) => {
       if (saving || target === get("base")) return;
@@ -916,20 +950,21 @@ function createSetup(api) {
         path.title = path.value;
         drawProjects();
       }
-      if ([purpose, notes].includes(target)) confirm.checked = false;
+      if (target === purpose || target === notes) confirm.checked = false;
       preview();
       if (target === notes || (target === purpose && original && !readSections(original).purpose)) {
         get("file").scrollTop = get("file").scrollHeight;
       } else if (target === purpose) get("file").scrollTop = 0;
     });
-    get("base").addEventListener("change", ({ target }) => {
+    get("base").addEventListener("change", () => {
       edited = true;
       problem = "";
-      void chooseHome(true, target.value ? projects[Number(target.value)] : undefined);
+      const choice = get("base").value;
+      void chooseHome(true, choice ? projects[Number(choice)] : undefined);
     });
     modal.addEventListener("keydown", (event) => {
       event.stopPropagation();
-      if (event.isComposing || event.target.closest("option")) return;
+      if (event.isComposing || (event.target instanceof Element && event.target.closest("option"))) return;
       if (event.key !== "Enter") return moveChoiceFocus(event);
       if (event.repeat) return;
       if (event.target === get("path")) {
@@ -946,10 +981,11 @@ function createSetup(api) {
       if (!modal.open || saving || !project || api.environmentId !== environmentId) return;
       const latest = api.projects().find(p => p.id === project.id && p.path === project.path);
       if (!latest || JSON.stringify(latest.folders) === JSON.stringify(project.folders)) return;
-      const [kind, i] = (document.activeElement?.dataset.mtaAction ?? "").split("-");
+      const [kind, i] = (document.activeElement?.getAttribute("data-mta-action") ?? "").split("-");
       const entries = () => ["pick", "claudeshare", "codexshare"].includes(kind) ? options : kind === "remove" ? selected() : [];
       const focused = entries()[Number(i)];
       project.folders = latest.folders;
+      if (!optIn) allowLinks.checked = false;
       updateAutomatic(latest);
       drawProjects();
       preview();

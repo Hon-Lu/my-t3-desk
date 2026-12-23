@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const { groupedChatKeys } = require("../src/agents/app.cjs");
+const { groupedChatKeys, railGroups } = require("../src/agents/app.cjs");
 const { createNavigation, patchNavigation } = require("./agents-navigation.cjs");
 
 const group = (chats, fold = false) => [{ environmentId: "local", fold }, chats];
@@ -75,6 +75,30 @@ test("folded Agents keep native shelves, pending and running rows reachable", ()
   assert.equal(folded.keys, folded.traversal);
   publish(nav, [group(chats)]);
   assert.deepEqual(project().keys, chats.map((chat) => "local:" + chat.id));
+});
+
+test("closed history is omitted from shortcuts without losing drafts, pending input or native search", () => {
+  const nav = createNavigation();
+  const agent = { id: "a", environmentId: "local", main: "main",
+    closedChats: ["old", "draft", "attention", "running", "unread"] };
+  const rows = [{ id: "main" }, { id: "old" }, { id: "draft", draftId: "dd" },
+    { id: "attention", pending: true }, { id: "running", running: true }, { id: "unread", signal: { kind: "done" } }];
+  const groups = [[agent, rows]];
+  const { visible, navigation } = railGroups(groups, "main");
+  assert.deepEqual(visible[0][1].map(t => t.id), ["main", "attention", "running", "unread"]);
+  assert.deepEqual(visible[0][2].map(t => t.id), ["old", "draft"]);
+  assert.equal(rows.length, 6);
+  nav.publish(navigation, false, groupedChatKeys(groups));
+  const drafts = new Map([["draft:dd", "dd"], ["draft:other", "other"]]);
+  const threads = ["local:old", "local:main", "local:ordinary"];
+  const scope = new Map([["local:old", "active"]]);
+  const project = show => nav.project(nav.snapshot(), show, scope, drafts, threads, null, "local:main");
+  assert.deepEqual(project(true).keys, ["local:main", "local:attention", "local:running", "local:unread",
+    "draft:other", "local:ordinary"]);
+  assert.deepEqual(project(false).keys, [...drafts.keys(), ...threads]);
+  scope.set("local:old", "pinned");
+  assert.ok(project(true).keys.includes("local:old"));
+  assert.ok(railGroups(groups, "old").visible[0][1].some(row => row.id === "old"));
 });
 
 test("recent searches, search results and an empty Agents list preserve the native route and keys", () => {

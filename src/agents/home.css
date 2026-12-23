@@ -1,0 +1,90 @@
+/* The only composer decoration is the identity on a blank Home draft. */
+[data-chat-composer-stack]:has(> .mth-intro) > .absolute:has([data-draft-project-trigger]) {
+  visibility: hidden;
+}
+.mth-intro {
+  width: 100%;
+  min-width: 0;
+  padding-bottom: 14px;
+  pointer-events: none;
+  text-align: center;
+  color: var(--muted-foreground);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mth-intro svg { display: inline; width: 14px; height: 14px; margin: 0 6px 2px 0; }
+.mth-intro h1 {
+  color: var(--foreground);
+  font-weight: 500;
+  font-size: clamp(1.25rem, 4vw, 1.85rem);
+  letter-spacing: -.025em;
+  margin: 4px 0;
+  text-wrap: balance;
+}
+@media (max-height: 480px) { .mth-intro { display: none; } }
+
+/* Home uses the Tasks panel's native rows, theme, motion and focus rings. */
+.mta-panel {
+  .mth-state { color: var(--p-mid); flex: none; }
+  .mth-linked { color: var(--p-dim); font-size: 12px; line-height: 18px; margin-top: 4px; }
+  .mth-work { overflow-wrap: anywhere; font-size: 13px; line-height: 20px; margin: 6px 0 12px; }
+  .mth-work > .mth-section { border-top: 1px solid var(--p-edge); }
+  .mth-section > .mta-p-section > .mta-p-clip { white-space: normal; overflow-wrap: anywhere; }
+  .mth-section > .mta-p-fold-body:not(:empty) { padding: 3px 0 10px; }
+  .mth-section .mth-section { margin-top: 5px; }
+  .mth-section .mth-section > .mta-p-section { color: var(--p-dim); }
+  .mth-field, .mth-log {
+    display: grid;
+    grid-template-columns: minmax(72px, 24%) minmax(0, 1fr);
+    gap: 6px 12px;
+    padding: 4px 0;
+    align-items: baseline;
+    white-space: pre-wrap;
+  }
+  .mth-field > :first-child, .mth-log time { font-size: 12px; color: var(--p-dim); }
+  .mth-field > :last-child, .mth-log span { user-select: text; unicode-bidi: plaintext; }
+  .mth-log { grid-template-columns: minmax(84px, 30%) minmax(0, 1fr); font-size: 12px; line-height: 18px; }
+  .mth-work code, .mth-code { font: 12px/19px var(--font-mono, monospace); }
+  .mth-code {
+    border-radius: var(--radius-md, 6px);
+    padding: 10px 12px;
+    background: var(--code-background, var(--p-hover));
+    white-space: pre-wrap;
+    tab-size: 2;
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+  .mth-code:focus-visible { outline: 2px solid var(--p-ring); outline-offset: -2px; }
+  .mth-question, .mth-warning, .mth-report { padding-block: 5px; white-space: pre-wrap; }
+  .mth-question { font-weight: 500; }
+  .mth-warning { color: var(--warning-foreground, var(--p-fg)); }
+  .mth-report { color: var(--p-fg); font-size: 14px; line-height: 22px; }
+  .mth-work .mta-p-note { margin-block: 5px; }
+  .mth-actions, .mth-confirm:has(p), .mth-consent {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .mth-actions:empty { display: none; }
+  .mth-actions .mta-p-link { margin-top: 0; }
+  .mth-confirm:has(p) {
+    flex: 1 0 100%;
+    justify-content: flex-end;
+    margin: 0;
+    padding: 6px 10px;
+    background: var(--p-hover);
+    border-radius: var(--radius-md, 6px);
+  }
+  .mth-confirm p { flex-basis: 100%; }
+  .mth-consent { flex-wrap: nowrap; align-items: flex-start; margin-bottom: 8px; cursor: pointer; }
+  .mth-consent input { flex: none; margin: 3px 2px 0 0; accent-color: var(--primary); }
+  @container (max-width: 300px) {
+    .mth-field, .mth-log { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    .mth-code { padding: 8px; }
+  }
+}

@@ -396,6 +396,7 @@ function createBridge(api, native, modules) {
   // turns up to date on a settings change without touching historical chats.
   async function syncFolders(a) {
     if (!active(a)) return;
+    await api.homeActivity?.permissions?.(a);
     return serial(a, async () => {
       const snapshot = native.registry.get(native.threadCommands.snapshotAtom(a.environmentId));
       const chats = new Set(a.chats);
@@ -407,7 +408,8 @@ function createBridge(api, native, modules) {
           const grant = await read(a, file);
           if (!grant || grant.disabled || grant.agent !== a.id || grant.project !== a.projectId ||
               grant.thread !== row.id || grant.environment !== a.environmentId || grant.root !== a.path) continue;
-          await write(a, file, { ...grant, excludedFolders: a.excludedFolders });
+          await write(a, file, { ...grant, excludedFolders: a.excludedFolders,
+            ...(a.includedFolders && { includedFolders: a.includedFolders }) });
         } catch {
           // The local selection is already saved. One failed refresh must
           // not prevent other active chats from receiving it.
@@ -479,9 +481,20 @@ function createBridge(api, native, modules) {
         migrate(a);
         if (!state.last || api.store(journalKey(a)).pending.length) await sync(a, state, "turn");
         const account = role.identified ? await hash(role.memoryAccount) : null;
+        const providers = native.present && await Promise.all((native.registry.get(native.present.providersByEnvironmentAtom)
+          .get(a.environmentId) || []).filter(p => p.enabled && ["codex", "claudeAgent"].includes(p.driver)).map(async p => ({
+            driver: p.driver === "claudeAgent" ? "claude" : "codex", instance: p.instanceId,
+            profile: await hash(api.providerScope(p.instanceId).memoryAccount),
+            models: (p.models || []).map(m => m.slug).filter(Boolean).slice(0, 100),
+          })));
         await write(a, chatFile(thread.id), { agent: a.id, project: a.projectId, root: a.path,
+          ...(providers && { homeAgent: 1, providers, t3Version: runtime.version,
+            engines: [native.threadCommands.startTurn && "thread", native.threadCommands.archive && "archive",
+              native.threadCommands.interruptTurn && "interrupt", native.threadCommands.watchPullRequest && "watch",
+              native.server.upsertScheduledTask && "schedule", native.server.saveWorkflowDefinition && "workflow"].filter(Boolean) }),
           thread: thread.id, environment: a.environmentId, provider: role.provider, instance, account,
-          home: role.memoryBase, excludedFolders: latest.excludedFolders });
+          home: role.memoryBase, excludedFolders: latest.excludedFolders,
+          ...(latest.includedFolders && { includedFolders: latest.includedFolders }) });
         state.last = Date.now();
         if (draft) return { ...target, input: { ...input, myT3AgentTools: true } };
         await switches(a, shell(thread.id), true);
@@ -515,7 +528,9 @@ function createBridge(api, native, modules) {
       clearTimeout(state.timer);
       state.timer = setTimeout(refresh, idle ? 1500 : 2600);
     }
-    if (Date.now() - state.last > (idle ? 45000 : 9000)) refresh();
+    // Idle conversations reconcile on the next turn, task action or
+    // thread change. Do not revisit a quiet Home on a wall-clock interval.
+    if (!idle && Date.now() - state.last > 9000) refresh();
   }
   return { prepareTurn, observe, record, stopped, resume, disable, syncFolders, referenceId, history,
     archivedTask: (ctx, id) => scope(ctx.agent).archive?.get(id),
