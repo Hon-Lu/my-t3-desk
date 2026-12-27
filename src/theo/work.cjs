@@ -41,26 +41,53 @@ function excerpt(text, limit) {
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u202A-\u202E\u2066-\u2069]/g," ").trim(), limit);
 }
 
+function eligibleMessage(m,{threadId,id}) {
+  return m.threadId === threadId && m.runId === id && !m.streaming &&
+    !m.textOmitted && typeof m.text === "string" && !m.notification && !m.workflowScript &&
+    !m.delegatedCompletion && !m.idleCompaction && !m.scheduledTaskId && !m.senderThreadId && !m.linkedSender;
+}
+
+// Shared with the on-demand CLI. Match only text actually sent by the user,
+// never a tool result, linked chat, generated watch report or attachment.
+function requestsFor(messages,run) {
+  const requests=messages.filter(m=>eligibleMessage(m,run) && m.role==="user" && m.createdBy==="user" &&
+    ["web","mobile"].includes(m.creationSource) && !m.id.startsWith("home-report:"));
+  if (!requests.some(m=>m.id===run.userMessageId)) return [];
+  return requests.map(m=>({id:m.id,text:excerpt(m.text,Infinity).replaceAll("\r\n","\n")}));
+}
+
 function exchange(source, run) {
   const { id:runId, threadId } = run;
-  const messages = source.messages.filter(m => m.threadId === threadId && m.runId === runId && !m.streaming &&
-    !m.textOmitted && typeof m.text === "string" && !m.notification && !m.workflowScript &&
-    !m.delegatedCompletion && !m.idleCompaction && !m.scheduledTaskId && !m.senderThreadId && !m.linkedSender);
-  const requests = messages.filter(m => m.role === "user" && m.createdBy === "user" &&
-    ["web","mobile"].includes(m.creationSource) && !m.id.startsWith("home-report:"));
-  if (!requests.some(m => m.id === run.userMessageId)) return;
+  const requests=requestsFor(source.messages,run);
+  if (!requests.length) return;
   const items = source.turnItems?.filter(i => i.type === "assistant_message" &&
     i.threadId === threadId && i.runId === runId);
   // Some projections omit turn items but retain the final message. Never
   // let asynchronous helpers, nested tools or intermediate prose count.
-  const answers = messages.filter(m => m.role === "assistant" && (!items?.length ||
+  const answers = source.messages.filter(m => m.role === "assistant" && eligibleMessage(m,run) && (!items?.length ||
     items.some(i => i.messageId === m.id && i.status === "completed" && !i.parentItemId &&
       !i.streaming && i.delivery !== "async" && (!i.phase || i.phase === "final_answer") &&
       (!i.providerThreadId || i.providerThreadId === run.providerThreadId))));
-  const user = excerpt(requests.map(m => m.text).join("\n"), 3200);
+  const user = clip(requests.map(m => m.text).join("\n").trim(),3200);
   const summary = excerpt(answers.at(-1)?.text || "", 4800);
   if (!user || !summary) return;
-  return { runId, threadId, at: time(run.completedAt) || Date.now(), user, summary, pending:"" };
+  return { runId, threadId, ordinal:run.ordinal, at: time(run.completedAt) || Date.now(), user, summary, pending:"", requests };
+}
+
+// Subtract only the verified clause from its original message. A second
+// request, even identical text in another message, still gets organized.
+function remaining(turn,coverage) {
+  if (!coverage?.length) return turn;
+  const spans=coverage.toSorted((a,b)=>b.start-a.start);
+  const parts=turn.requests.map(({id,text})=>{
+    for (const {message,quote,start} of spans) {
+      if (message!==id || !quote || !text.startsWith(quote,start)) continue;
+      const tail=text.slice(start+quote.length).replace(/^[\s,.;，。；、!?！？]+/u,"");
+      text=text.slice(0,start)+"\n"+tail;
+    }
+    return text.trim();
+  }).filter(text=>/[^\s\p{P}]/u.test(text));
+  return parts.length ? {...turn,user:clip(parts.join("\n"),3200)} : null;
 }
 
 function lines(text, prefix) {
@@ -72,16 +99,20 @@ function lines(text, prefix) {
 
 // Same citation contract as CC Bot Desk, using the installed CLI chosen by
 // this Home. Never submit a transcript, an attachment or another Home's data.
-function request(cards, turn) {
+function request(cards, turn, coverage=[]) {
   const user = lines(turn.user, "U"), assistant = lines(turn.summary, "A");
-  const candidates = cards.filter(c => !c.legacy || !protectedCard(c)).sort((a,b) => Number(protectedCard(a)) - Number(protectedCard(b)) || b.at - a.at)
+  const blocked=new Set(coverage.map(e=>e.card));
+  const handled=cards.filter(c=>blocked.has(c.id)).map(c=>c.title);
+  const candidates = cards.filter(c => !blocked.has(c.id) && (!c.legacy || !protectedCard(c))).sort((a,b) => Number(protectedCard(a)) - Number(protectedCard(b)) || b.at - a.at)
     .slice(0,18).map(c => ({
       id:c.id, title:c.title, status:c.status, origin:clip(c.origin,160),
       summary:protectedCard(c) ? undefined : clip(c.summary,160),
       pending:protectedCard(c) ? undefined : clip(c.pending,140),
     }));
-  const prompt = rules + "\n" + JSON.stringify({cards:candidates,user,assistant});
-  return { user, assistant, candidates, prompt };
+  const prompt = rules + (coverage.length ?
+    "\nHome already handled the excluded goals. Never add or change them, even under another title. Use only remaining U requests, not work mentioned only in A." : "") +
+    "\n" + JSON.stringify({cards:candidates,user,assistant,excluded:handled.length ? handled : undefined});
+  return { user, assistant, candidates, prompt, blocked };
 }
 
 function proposals(output, context) {
@@ -132,7 +163,8 @@ function proposals(output, context) {
     const change = read(row);
     if (change) rows.push({title,...change});
   }
-  if (!rows.length && (output.updates.length || output.additions.length)) throw new Error("Invalid citations");
+  if (!rows.length && (output.updates.some(row=>!context.blocked?.has(row?.id)) || output.additions.length))
+    throw new Error("Invalid citations");
   return rows;
 }
 
@@ -161,7 +193,10 @@ function createWork({env, homeId, threadId, selection, classify, store, changed 
   function snapshot(data) {
     if (!Array.isArray(data?.cards) || !Number.isSafeInteger(data.archived)) throw Error("Missing task snapshot");
     if (disposed) return;
-    cards=data.cards;
+    // A no-op refresh must not cancel a user's open acceptance dialog.
+    if (cards.length!==data.cards.length ||
+        cards.some((c,i)=>c.id!==data.cards[i].id || c.rev!==data.cards[i].rev || c.number!==data.cards[i].number))
+      cards=data.cards;
     archived=data.archived;
     clearTimeout(timer);
     if (data.expires!=null) {
@@ -201,7 +236,7 @@ function createWork({env, homeId, threadId, selection, classify, store, changed 
     if (disposed) return;
     loading=!cards.length;
     loaded=serial(async()=>{
-      const data=await store({op:"list"});
+      const data=await store({op:"list",threadId});
       const initial=!data.seeded;
       snapshot(initial ? await migrate() : data);
       if (storageFailure) { storageFailure=false; error=""; }
@@ -260,7 +295,9 @@ function createWork({env, homeId, threadId, selection, classify, store, changed 
     // A unique receipt is committed before a model call, including across windows.
     const data=await send({op:"claim",threadId,runId:turn.runId});
     if (!data?.claimed || !valid()) return;
-    const context = request(data.cards,turn);
+    turn=remaining(turn,data.coverage);
+    if (!turn) return;
+    const context = request(data.cards,turn,data.coverage);
     const [provider,slug] = JSON.parse(model);
     let rows;
     try {
@@ -278,7 +315,7 @@ function createWork({env, homeId, threadId, selection, classify, store, changed 
     for (const row of rows) {
       if (row.id) row.rev=data.cards.find(c=>c.id===row.id)?.rev;
     }
-    await send({op:"apply",threadId,runId:turn.runId,at:turn.at,origin:clip(turn.user,400),rows});
+    await send({op:"apply",threadId,runId:turn.runId,ordinal:turn.ordinal,at:turn.at,origin:clip(turn.user,400),rows});
   }
 
   // Baseline on mount and model changes, even when older history pages load
@@ -303,31 +340,42 @@ function createWork({env, homeId, threadId, selection, classify, store, changed 
     const previous = high ?? 0;
     high = Math.max(previous,runs.at(-1)?.ordinal || 0);
     eligible = new Set([...eligible].filter(id => runs.some(r => r.id === id)));
+    let refresh=false;
     for (const run of runs) {
       if (!["completed","failed","cancelled","interrupted","rolled_back"].includes(run.status)) {
         if (reset || run.ordinal > previous) eligible.add(run.id);
         continue;
       }
-      if (run.status !== "completed") { eligible.delete(run.id); continue; }
       // T3 can initially return an empty shell, then hydrate old runs. An
       // increase in the visible ordinal alone is not evidence of new work.
       const requested = time(run.requestedAt);
       const afterStart = Number.isFinite(requested) && requested >= enabledAt;
       const fresh = eligible.has(run.id) || (initial && afterStart) ||
         (!reset && run.ordinal > previous && (!Number.isFinite(requested) || afterStart));
+      // The CLI writes outside this renderer. A normal claim already fetches
+      // the snapshot. Manual mode and interrupted turns have no claim.
+      if (fresh && loaded && (!model || run.status!=="completed") &&
+          !run.userMessageId?.startsWith("home-report:")) refresh=true;
+      if (run.status !== "completed") { eligible.delete(run.id); continue; }
       if (!fresh && latest && run.ordinal <= latest.ordinal) continue;
       const turn = exchange(source,run);
       if (!turn) {
-        if (fresh) eligible.add(run.id);
+        if (fresh && model) eligible.add(run.id);
+        else eligible.delete(run.id);
         continue;
       }
       eligible.delete(run.id);
-      if (!latest || run.ordinal >= latest.ordinal) latest = {...turn,ordinal:run.ordinal};
+      if (!latest || run.ordinal >= latest.ordinal) {
+        // Never persist the unabridged evidence used for matching.
+        const {requests,...brief}=turn;
+        latest=brief;
+      }
       if (!fresh || !model) continue;
       const epoch = generation;
       const work = () => processTurn(turn,model,epoch);
       queue = queue.then(() => locks?.request ? locks.request(key,work) : work()).catch(()=>failure(false));
     }
+    if (refresh && !storageFailure) return reload();
     return queue;
   }
   return { observe, load, retry, canRetry:()=>storageFailure, list:()=>cards, track, error:()=>error, loading:()=>loading,
@@ -337,4 +385,4 @@ function createWork({env, homeId, threadId, selection, classify, store, changed 
   };
 }
 
-module.exports = { createWork, exchange, request, proposals, excerpt };
+module.exports = { createWork, exchange, request, proposals, excerpt, requestsFor };

@@ -46,13 +46,14 @@ test("packaged frontend keeps native panels, model limits and thread context wit
     }
   }
   assert.deepEqual(fs.readdirSync(path.join(home,"my-t3-frontend","runtime","tools")).sort(),
-    ["classify-helper.cjs","home-skills.cjs","home-store.cjs","task-model.cjs","work-runner.cjs"], "Only on-demand local helpers");
+    ["classify-helper.cjs","home-skills.cjs","home-store.cjs","home-task.cjs","task-model.cjs","work-runner.cjs","work.cjs"], "Only on-demand local helpers");
   for(const name of Object.keys(imports)) {
     const code=fs.readFileSync(path.join(output,name),"utf8");
     execFileSync(process.execPath,["--input-type=module","--check"],{input:code,windowsHide:true});
   }
   assert.deepEqual(fs.readdirSync(path.join(home, "userdata")), ["environment-id"]);
   const main = asset("main");
+  assert.ok(main.includes("home-task.cjs") && main.includes("requestsFor("),"Home action and matching renderer shipped together");
   assert.ok(main.includes("myT3Home.connect(") && main.includes("myT3HomeRoute"), "standalone Home");
   assert.match(main,/projectSettings:[\w$]+,threadModel:[\w$]+,providerModel:[\w$]+,providerEnabled:[\w$]+/,
     "Home binds native T3 settings and model resolvers");

@@ -64,7 +64,12 @@ function lab() {
         ...options,locks:null,timer:()=>0,cancel(){},
       }) : ()=>({update(){},dispose(){}}),
       ruleFiles:()=>({setup:async merge=>({confirm:data.conflict&&!merge?["AGENTS.md"]:[]}),refresh:async()=>"rules"}),
-      createTaskStore:()=>async ({receipt})=>{
+      createTaskStore:(_,run,env,id,tid)=>async ({op,threadId,receipt})=>{
+        if (op==="retire") {
+          assert.equal(tid,threadId);
+          (state.retired??=[]).push([env,id,threadId]);
+          return {};
+        }
         transfer.files.set("adopted-"+receipt.id+".json",{exists:true,contents:JSON.stringify(receipt)});
       },createWork:()=>({list:()=>[],load:async()=>true,observe(){},dispose(){}}),renderSettings:(_,opts)=>{state.settings=opts;}
     });
@@ -154,7 +159,9 @@ test("two windows initialize once and cannot interrupt or remove the last custom
   await create({name:"Studio",path:"D:/Studio"});
   const studio=s.read().homes[1];
   s.data.threads.find(t=>t.id===studio.threadId).runtime={activeRunId:"running"};
+  first.native.runtime.dir="D:/T3/tools";
   await first.state.settings.remove(original);
+  assert.deepEqual(first.state.retired,[["local",original.id,original.threadId]]);
   await assert.rejects(second.state.settings.remove(studio),/at least one/);
   assert.deepEqual(s.read(),{homes:[studio],selected:studio.id});
   await s.settle(s.windowView());
@@ -258,7 +265,9 @@ test("concurrent Home source choices merge per path and stale project clicks fai
   assert.deepEqual(s.read().homes[0].memoryProjects.map(p=>p.projectId),["A","B"]);
   s.data.projects=s.data.projects.filter(p=>p.id!=="C");
   assert.throws(()=>first.setMemorySource(first.selected,stale,true),/changed/);
+  a.native.runtime.dir="D:/T3/tools";
   await first.startFresh(first.selected);
+  assert.deepEqual(a.state.retired,[["local",first.selected.id,first.selected.threadId]]);
   await s.settle(a);
   assert.notEqual(s.read().homes[0].threadId,first.selected.threadId);
   assert.deepEqual(s.read().homes[0].memoryProjects.map(p=>p.projectId),["A","B"]);
