@@ -102,7 +102,16 @@ function lines(text, prefix) {
 function request(cards, turn, coverage=[]) {
   const user = lines(turn.user, "U"), assistant = lines(turn.summary, "A");
   const blocked=new Set(coverage.map(e=>e.card));
-  const handled=cards.filter(c=>blocked.has(c.id)).map(c=>c.title);
+  const handled=cards.filter(c=>blocked.has(c.id));
+  // Keep the original citation ids. A numbered card confirmation cannot
+  // serve as evidence for another addition, even under a different title.
+  if (handled.length) {
+    for (const [id,text] of Object.entries(assistant)) {
+      const numbers=text.match(/#\d+/g);
+      if (numbers && handled.some(c=>numbers.includes("#"+c.number) && text.includes(c.title)))
+        delete assistant[id];
+    }
+  }
   const candidates = cards.filter(c => !blocked.has(c.id) && (!c.legacy || !protectedCard(c))).sort((a,b) => Number(protectedCard(a)) - Number(protectedCard(b)) || b.at - a.at)
     .slice(0,18).map(c => ({
       id:c.id, title:c.title, status:c.status, origin:clip(c.origin,160),
@@ -111,7 +120,7 @@ function request(cards, turn, coverage=[]) {
     }));
   const prompt = rules + (coverage.length ?
     "\nHome already handled the excluded goals. Never add or change them, even under another title. Use only remaining U requests, not work mentioned only in A." : "") +
-    "\n" + JSON.stringify({cards:candidates,user,assistant,excluded:handled.length ? handled : undefined});
+    "\n" + JSON.stringify({cards:candidates,user,assistant,excluded:handled.length ? handled.map(c=>c.title) : undefined});
   return { user, assistant, candidates, prompt, blocked };
 }
 

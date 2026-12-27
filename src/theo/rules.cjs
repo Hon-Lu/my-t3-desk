@@ -17,7 +17,7 @@ const section = dir => [
   ...(dir ? [
     '- Only when the user explicitly asks to add/change a task card, run from this Home: node "' + dir.replaceAll("\\","/") +
     '/home-task.cjs" review|discussion|decision "title or #number" "exact user text" ["note (required for decision)"]. ' +
-    'Single card only: quote the full request. Otherwise quote unique, non-overlapping spans covering all and only handled text, one per card. Escape shell arguments. No secrets. Only the user accepts. Leave routine work to automatic organization.'
+    'Quote the whole request for a single card alone. Otherwise quote one unique, non-overlapping span per card covering only the work handled. In mixed replies confirm each with #number and exact title on a separate line. Escape shell arguments. No secrets. Only the user accepts. Leave routine work to automatic organization.'
   ] : []),
   "- This folder survives a fresh start. Keep useful notes here, never secrets.",
   END

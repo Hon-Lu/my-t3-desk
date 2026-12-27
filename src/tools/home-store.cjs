@@ -200,7 +200,7 @@ function explicit(db,verify,{number,title,status,note}) {
     const same=previous.find(e=>e.message===message && e.quote===quote);
     if (same && card?.id===same.card && card.rev===same.rev && status===card.status &&
         note===(status==="decision" ? card.pending : card.history[0]?.summary))
-      return {number:card.number,status,replay:true};
+      return {number:card.number,title:card.title,status,replay:true};
     if (same || previous.some(e=>e.card===card?.id || (e.message===message &&
         start<e.start+e.quote.length && e.start<start+quote.length)) ||
         db.prepare("SELECT 1 FROM claims WHERE receipt=?").get(receipt))
@@ -220,7 +220,7 @@ function explicit(db,verify,{number,title,status,note}) {
     db.prepare("INSERT INTO handled VALUES(?,?,?,?,?,?)").run(receipt,id,message,quote,start,saved.rev);
     // Keep recent explicit actions even when automatic organization is off.
     db.exec("DELETE FROM handled WHERE receipt IN (SELECT receipt FROM handled GROUP BY receipt ORDER BY max(rowid) DESC LIMIT -1 OFFSET 128)");
-    return {number:saved.number,status};
+    return {number:saved.number,title:saved.title,status};
   });
 }
 

@@ -102,6 +102,7 @@ test("installed Home command and two open windows converge without any classifie
   const results=await Promise.all([s.cli(),s.cli()]);
   assert.deepEqual(results.map(r=>r.number),[1,1]);
   assert.equal(results.filter(r=>r.replay).length,1);
+  assert.ok(results.every(r=>r.title===action[1]));
   await assert.rejects(s.cli(["discussion",action[1],request]));
   await assert.rejects(s.cli([...action,"changed"]));
   await assert.rejects(s.cli(["review","Other title",request]));
@@ -132,7 +133,7 @@ test("multiple clauses cover a whole request without consuming other user messag
   const [a,b]=s.work.list().sort((x,y)=>x.number-y.number);
   assert.equal(b.pending,"請選版本");
   await s.step("把乙改為待驗收，調整匯出。");
-  await s.cli(["review","#2","把乙改為待驗收"]);
+  assert.equal((await s.cli(["review","#2","把乙改為待驗收"])).title,"乙");
   s.add("同步修正預覽。",{creationSource:"mobile"});
   s.answer({updates:[{id:b.id,...proposal,status:"discussion"}],additions:[
     {...proposal,title:"調整匯出"},{...proposal,title:"同步修正預覽",quote:"U2",summary:["A2"]}]});
@@ -153,6 +154,20 @@ test("multiple clauses cover a whole request without consuming other user messag
     {title:"另一個標題",user:"把乙改為待驗收",summary:"x",pending:"",status:"discussion"}]});
   assert.equal(data.cards.find(c=>c.id===b.id).status,"review");
   assert.equal(data.cards.length,4);
+});
+
+test("a card confirmation cannot be reused under a different title in a mixed reply",async t=>{
+  const s=await lab(t);
+  await s.step("補一張範例驗收卡。請修正匯出。");
+  await s.cli(["review","範例驗收","補一張範例驗收卡。"]);
+  s.answer({...output,additions:[
+    {...proposal,title:"換個名稱的驗收"},
+    {...proposal,title:"匯出修正",summary:["A2"]},
+  ]});
+  await s.end("已補開 #1「範例驗收」。範例驗收的匯出 #10 修正完成。");
+  assert.deepEqual(s.modelCalls[0].assistant,{A2:"範例驗收的匯出 #10 修正完成。"});
+  assert.deepEqual(s.work.list().map(c=>c.title).sort(),["範例驗收","匯出修正"].sort());
+  assert.equal(s.work.error(),"");
 });
 
 test("a late message in the same run is still classified once across windows",async t=>{
