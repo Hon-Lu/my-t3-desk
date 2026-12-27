@@ -220,6 +220,7 @@ function installHome(native, tools) {
   const connected=()=>get(native.summaries.connectedEnvironmentIdsAtom).includes(env) && native.canOperate(env);
   function ruleAccess(project,alias,validate) {
     return tools.ruleFiles({cwd:project.workspaceRoot,alias,files,run,validate,
+      dir:native.runtime?.environment===env ? native.runtime.dir : undefined,
       overlay:f=>get(files.optimisticFile({environmentId:env,...f})),
       conflict:name=>name+tr(" changed outside this editor. Reload before saving.",
         " 已在其他位置更改。请重新载入后再保存。")});
@@ -311,6 +312,12 @@ function installHome(native, tools) {
       });
     } finally { release(); }
   }
+  // Removing or restarting Home leaves the old native conversation readable.
+  // Revoke its task command before a different thread reuses this database.
+  async function retire(h,old) {
+    if (old && native.runtime?.dir && native.runtime.environment===env)
+      await tools.createTaskStore(native,run,env,h.id,h.threadId)({op:"retire",threadId:h.threadId});
+  }
   function removeTarget(live,h) {
     if (lookup(h.id,live)?.threadId!==h.threadId) throw Error(tr("Home changed. Reopen settings.","Home 已变更，请重新打开设置。"));
     const next=connected() && replacement(live,h,active);
@@ -347,6 +354,7 @@ function installHome(native, tools) {
         if (mode==="remove") {
           removeTarget(live,h); // Guard before interrupting any run.
           const idle=await stopCurrent(old);
+          await retire(h,old);
           update(data=>{
             const next=removeTarget(data,h);
             data.homes=data.homes.filter(item=>item.id!==h.id);
@@ -375,6 +383,7 @@ function installHome(native, tools) {
         const threadId="home:"+id();
         await run(commands.create,{threadId,projectId,title:name,modelSelection:selection,
           runtimeMode:"full-access",interactionMode:"default",branch:null,worktreePath:null});
+        if (fresh) await retire(h,old);
         const item={watches:[],watchAll:false,id:projectId,classifier:input.classifier || null,...h,threadId,projectId,name,path,since:stamp()};
         if (adopting) item.excludedFolders=input.excludedFolders;
         update(data=>{

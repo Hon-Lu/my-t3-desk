@@ -110,10 +110,10 @@ const page = html.replace("<head>", "<head>" + newline + "    " + map)
   .replace("</head>", () => "  " + link + newline + "    " + guard + newline + "  </head>");
 helpers.install();
 if (helpers.manifest) {
-  for (const name of ["task-model.cjs","work-runner.cjs","classify-helper.cjs","home-store.cjs"]) {
+  for (const name of ["task-model.cjs","work-runner.cjs","classify-helper.cjs","work.cjs","home-store.cjs","home-task.cjs"]) {
     const file=path.join(helpers.manifest.dir,name);
     const temp=file+"."+process.pid+".tmp";
-    fs.copyFileSync(path.join(__dirname,"../src",name==="home-store.cjs"?"tools":"theo",name),temp);
+    fs.copyFileSync(path.join(__dirname,"../src",name.startsWith("home-")?"tools":"theo",name),temp);
     fs.renameSync(temp,file);
   }
 }

@@ -24,6 +24,14 @@ Each Home stores its tasks in `~/.t3/my-t3-frontend/home-work/<environment>/<pro
 
 Cards keep up to ten recent excerpts. Accepted work leaves the daily list after 30 days. **Archived tasks** searches older cards on demand, 30 at a time. Manual decisions take precedence over late classification results.
 
+### Ask Home to record a task
+
+Ask Home to add a card for review or change an open card by number. This also works with automatic organization **Off**. Only you can accept a card. Paused and accepted cards cannot be edited by Home. Open the Home once after updating Desk so its managed instructions and local task list are current.
+
+The built-in instructions point to a local command. During a live user request Home runs it from its own folder, choosing `review`, `discussion` or `decision` and supplying the title or quoted `"#number"`, the exact user request and an optional note (required for a decision). The command checks the current T3 thread, folder, active run and user text. It cannot select a different Home or attach to a previous turn. A title matching one open card reuses it.
+
+For multiple goals, Home quotes a distinct, non-overlapping part of the request for each explicit card. A successful edit and the matching text are recorded together. The panel refreshes at the end of the turn. Fully covered turns skip the organizer, while remaining requests and later messages are eligible for normal classification. A failed command leaves the request eligible. No background service, new MCP server or per-turn model check is required.
+
 ### Move a previous Desk Agent into Home
 
 Use the same computer, local user, Desktop profile and project folder. Save drafts and finish syncing the original Agent before switching builds. Install this version, keep Desktop open and run the preview, then apply with the intended absolute path.

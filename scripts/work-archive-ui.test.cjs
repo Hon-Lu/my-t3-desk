@@ -216,3 +216,31 @@ test("Task load and write failures allow explicit retries without dropping draft
     check(input().value==="changed" && reading.tasks.draft==="changed","disposed write cannot replace a later draft");
   });
 });
+
+test("Explicit Home cards refresh with automatic organization off and invalidate stale acceptance",t=>{
+  runBrowser(t,async ({pane,find,button,check,click,card,calls,warnings,defer,work,ctx,mount})=>{
+    let rows=[];
+    ctx.organizer={mode:"off"};
+    work.list=()=>rows;
+    work.accept=id=>defer("accept",id);
+    const view=mount();
+    check(find(".mtw-clear") && !find(".mtw-row"),"empty manual list");
+    const review={...card(56,"review"),title:"範例程式試用"};
+    rows=[review];
+    view.sync(ctx);
+    check(button("Needs you") && find(".mtw-num").textContent==="#56","new review in Needs you");
+    click(review.title+" · For review");
+    check(find(".mtw-name").textContent===review.title && button("Accept"),"review detail allows acceptance");
+    click("Accept");
+    const stale=button("Accept and close");
+    check(stale && !calls.length,"only the user can confirm");
+    rows=[{...review,status:"decision",pending:"Which build?"}];
+    view.sync(ctx);
+    stale.click();
+    check(pane.textContent.includes("Needs input · #56") && find(".mtw-pending").textContent==="Which build?",
+      "same detail shows the new decision");
+    check(button("Accept") && !button("Accept and close") && !calls.length && !warnings.length,"discard old confirmation");
+    click("Back to tasks");
+    check(pane.querySelectorAll(".mtw-row").length===1 && button(review.title+" · Needs input"),"one updated card");
+  });
+});

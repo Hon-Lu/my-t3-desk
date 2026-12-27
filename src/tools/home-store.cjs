@@ -161,16 +161,87 @@ function add(db,threadId,title,entry,status,now) {
   return id;
 }
 
-function apply(db,{rows,threadId,runId,at,origin}) {
-  if (!db.prepare("SELECT 1 FROM claims WHERE receipt=?").get(JSON.stringify([threadId,runId]))) return;
+// A Home can start fresh or be removed without archiving its old native
+// thread. Only the desktop binds a live session. A delayed list from another
+// window cannot grant access again after retirement.
+function bind(db,threadId,retire) {
+  if (!threadId?.startsWith("home:")) throw Error("Invalid Home session");
+  db.exec("CREATE TABLE IF NOT EXISTS home_sessions(thread TEXT PRIMARY KEY, retired INTEGER NOT NULL);" +
+    "CREATE TABLE IF NOT EXISTS handled(receipt TEXT, card TEXT, message TEXT, quote TEXT, start INTEGER, rev INTEGER, PRIMARY KEY(receipt,card))");
+  if (retire) db.prepare("INSERT OR REPLACE INTO home_sessions VALUES(?,1)").run(threadId);
+  else {
+    db.prepare("INSERT OR IGNORE INTO home_sessions VALUES(?,0)").run(threadId);
+    if (!db.prepare("SELECT 1 FROM home_sessions WHERE thread=? AND retired=0").get(threadId))
+      throw Error("Retired Home");
+  }
+}
+
+function handled(db,receipt) {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='handled'").get()) return [];
+  return db.prepare("SELECT card,message,quote,start,rev FROM handled WHERE receipt=?").all(receipt);
+}
+
+// Only the installed Home CLI calls this, never model output or renderer
+// payloads. Recheck native ownership *after* acquiring the same write lock
+// as claim/apply. Either the card and its coverage both commit, or neither.
+function explicit(db,verify,{number,title,status,note}) {
+  return transact(db,()=>{
+    const {threadId,runId,ordinal,message,quote,start}=verify();
+    if (!db.prepare("SELECT 1 FROM home_sessions,owner WHERE thread=? AND retired=0 AND seeded=1").get(threadId))
+      throw Error("Home not ready");
+    if (!["discussion","decision","review"].includes(status) || !quote || !message ||
+        (status==="decision" && !note)) throw Error("Invalid request");
+    const receipt=JSON.stringify([threadId,runId]);
+    const rows=number ? db.prepare("SELECT * FROM cards WHERE number=?").all(number) :
+      db.prepare("SELECT * FROM cards WHERE title_key=? LIMIT 2").all(key(title));
+    if (rows.length>1 || (number && !rows.length)) throw Error("Unknown or ambiguous card");
+    const card=decode(rows[0]);
+    const previous=handled(db,receipt);
+    const same=previous.find(e=>e.message===message && e.quote===quote);
+    if (same && card?.id===same.card && card.rev===same.rev && status===card.status &&
+        note===(status==="decision" ? card.pending : card.history[0]?.summary))
+      return {number:card.number,title:card.title,status,replay:true};
+    if (same || previous.some(e=>e.card===card?.id || (e.message===message &&
+        start<e.start+e.quote.length && e.start<start+quote.length)) ||
+        db.prepare("SELECT 1 FROM claims WHERE receipt=?").get(receipt))
+      throw Error("Conflicting operation");
+    if (card && !editable(card)) throw Error("Protected card");
+    const at=Date.now();
+    const entry={threadId,runId,ordinal,at,user:quote.slice(0,400),
+      summary:status==="decision" ? "" : note,pending:status==="decision" ? note : ""};
+    let id;
+    if (card) {
+      id=card.id;
+      card.history=[entry,...card.history].slice(0,10);
+      Object.assign(card,{at,threadId,status,pending:entry.pending,summary:entry.summary || card.summary});
+      replace(db,card);
+    } else id=add(db,threadId,title,entry,status,at);
+    const saved=existing(db,id);
+    db.prepare("INSERT INTO handled VALUES(?,?,?,?,?,?)").run(receipt,id,message,quote,start,saved.rev);
+    // Keep recent explicit actions even when automatic organization is off.
+    db.exec("DELETE FROM handled WHERE receipt IN (SELECT receipt FROM handled GROUP BY receipt ORDER BY max(rowid) DESC LIMIT -1 OFFSET 128)");
+    return {number:saved.number,title:saved.title,status};
+  });
+}
+
+function apply(db,{rows,threadId,runId,ordinal,at,origin}) {
+  const receipt=JSON.stringify([threadId,runId]);
+  if (!db.prepare("SELECT 1 FROM claims WHERE receipt=?").get(receipt)) return;
+  const covered=handled(db,receipt);
   const prior=db.prepare("SELECT * FROM cards WHERE status!='done' OR at>?").all(at-month).map(decode);
   for (const row of rows) {
     const {user,summary,pending,status}=row;
     if (!editable(row) || !statuses.has(status)) throw Error("Invalid automatic task status");
-    const entry={threadId,runId,at,user,summary,pending};
+    if (covered.some(e=>e.card===row.id || e.quote===user)) continue;
+    const entry={threadId,runId,ordinal,at,user,summary,pending};
     if (row.id) {
       const card=existing(db,row.id);
       if (!editable(card) || card.rev!==row.rev) continue;
+      // A delayed turn can claim *after* a newer edit, reading its latest
+      // revision. Order by the native run within a thread, time across starts.
+      const last=card.history[0];
+      if (last?.threadId===threadId && last.ordinal && ordinal ?
+          last.ordinal>=ordinal : last?.at>at) continue;
       card.history=[entry,...card.history].slice(0,10);
       Object.assign(card,{at,threadId,pending,status,summary:summary||card.summary});
       replace(db,card);
@@ -217,13 +288,22 @@ function execute(db,r,now=Date.now()) {
       seed(db,r);
       if (!r.last) return {};
     }
-    let id,claimed;
-    if (r.op==="claim") claimed=claim(db,JSON.stringify([r.threadId,r.runId]));
+    if (r.op==="retire") {
+      bind(db,r.threadId,true);
+      return {};
+    }
+    if (r.op==="list" && r.threadId) bind(db,r.threadId,false);
+    let id,claimed,coverage;
+    if (r.op==="claim") {
+      const receipt=JSON.stringify([r.threadId,r.runId]);
+      claimed=claim(db,receipt);
+      if (claimed) coverage=handled(db,receipt);
+    }
     else if (r.op==="apply") apply(db,r);
     else if (["track","pause","resume","accept"].includes(r.op)) id=act(db,r,now);
     else if (!["list","seed"].includes(r.op)) throw Error("Unknown task operation");
-    return {...snapshot(db,now),id,claimed};
-  },!["list","archive"].includes(r.op));
+    return {...snapshot(db,now),id,claimed,coverage};
+  },r.op!=="archive" && (r.op!=="list" || !!r.threadId));
 }
 
 function check(db) {
@@ -267,7 +347,7 @@ function importLegacy({t3,env,homeId,cards,apply=false}) {
   } finally { db.close(); }
 }
 
-module.exports={openStore,execute,importLegacy};
+module.exports={openStore,execute,importLegacy,explicit};
 
 // A local terminal only carries a UUID in its command line. Resolve the
 // database from this helper's installation, never from a caller-supplied path.
