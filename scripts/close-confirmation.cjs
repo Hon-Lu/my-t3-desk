@@ -1,7 +1,7 @@
 "use strict";
 
 const path = require("node:path");
-const { language } = require("../src/agents/locale.cjs");
+const { language } = require("../src/language.cjs");
 const { installCloseConfirmation } = require("../src/close-confirmation.cjs");
 
 // Use the exported requestConfirmDialog(message, options, view) behind

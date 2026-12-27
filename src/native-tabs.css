@@ -1,0 +1,6 @@
+/* T3 swaps the surface icon for its close button on hover or focus.
+   Move that slot together so the title and hit target never jump. */
+.group\/tab > button.group\/close { order: 1; }
+[data-right-panel-tab-list] .group\/tab:has(> button.group\/close) {
+  padding-inline: 0.5rem 0.375rem;
+}

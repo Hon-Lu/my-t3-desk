@@ -4,8 +4,7 @@ const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 
 const { closeScript } = require("./close-confirmation.cjs");
-const { prepareAgents } = require("./agents.cjs");
-const { prepareRuntime } = require("./agents-tools.cjs");
+const { patchComposerUsage } = require("./composer-usage.cjs");
 const { preparePreview } = require("./render-theme.cjs");
 
 const root = path.resolve(__dirname, "..");
@@ -47,11 +46,22 @@ if (!html.includes("<head>") || !html.includes("</head>") || !html.includes("t3c
 
 // Validate all client hooks before touching the active desktop frontend.
 const css = fs.readFileSync(path.join(root, "src", "codex.css"), "utf8");
-const runtime = prepareRuntime();
-const agents = prepareAgents(source, runtime?.manifest);
+const tabs = fs.readFileSync(path.join(root, "src", "native-tabs.css"), "utf8");
+const assets = fs.readdirSync(path.join(source, "assets"));
+function asset(prefix, patch) {
+  const files = assets.filter(f => f.startsWith(prefix + "-") && f.endsWith(".js"));
+  if (files.length !== 1) throw new Error("Expected one T3 " + prefix + " asset.");
+  const name = path.join("assets", files[0]);
+  return { name, js: patch(fs.readFileSync(path.join(source, name), "utf8")) };
+}
+const modules = [
+  preparePreview(source, css),
+  asset("ChatView", patchComposerUsage),
+  asset("ownerWindow", js => js),
+];
 // A second writer would silently replace the first, even if both patches passed.
 const patches = new Map();
-for (const { name, js } of [preparePreview(source, css), ...agents.patches]) {
+for (const { name, js } of modules) {
   if (patches.has(name)) throw new Error("Duplicate T3 asset patch: " + name);
   patches.set(name, js);
 }
@@ -59,7 +69,6 @@ for (const { name, js } of [preparePreview(source, css), ...agents.patches]) {
 const close = closeScript(patches);
 
 // Electron supports reading individual ASAR files but not recursive fs.cpSync.
-runtime?.install();
 fs.mkdirSync(output, { recursive: true });
 for (const name of fs.readdirSync(source, { recursive: true })) {
   if (name === "index.html") continue;
@@ -70,7 +79,7 @@ for (const name of fs.readdirSync(source, { recursive: true })) {
 }
 
 const version = (contents) => createHash("sha256").update(contents).digest("hex").slice(0, 16);
-const stylesheet = css + "\n" + agents.css;
+const stylesheet = css + "\n" + tabs;
 fs.writeFileSync(path.join(output, "codex.css"), stylesheet);
 // Desktop reloads on index.html changes, so publish it last.
 const newline = html.includes("\r\n") ? "\r\n" : "\n";

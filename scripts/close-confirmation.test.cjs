@@ -5,7 +5,7 @@ const { setImmediate: settle } = require("node:timers/promises");
 const test = require("node:test");
 const { closeScript } = require("./close-confirmation.cjs");
 const { installCloseConfirmation } = require("../src/close-confirmation.cjs");
-const { language } = require("../src/agents/locale.cjs");
+const { language } = require("../src/language.cjs");
 
 function fixture(overrides = {}, load) {
   const events = new Map();
