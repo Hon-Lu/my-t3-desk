@@ -68,20 +68,6 @@ function errorText(cause) {
   );
 }
 
-// T3 keeps control of file access. Existing agents keep their original
-// discovery policy. New Homes opt into each discovered repository by path,
-// including repositories that appear after a settings dialog was closed.
-function homeFolders(agent, folders) {
-  if (!Array.isArray(agent.includedFolders)) return agent.excludedFolders ?? [];
-  const allowed = new Set(agent.includedFolders.map(pathKey));
-  const excluded = new Set(agent.excludedFolders ?? []);
-  for (const folder of folders) {
-    const path = pathKey(folder.path);
-    if (folder.discovered && !allowed.has(path)) excluded.add(path);
-  }
-  return [...excluded].sort();
-}
-
 function createData(native, getUI, changed, toast, { readMemories, memoryFolders }) {
   const { registry, files, present, drafts } = native;
   const env = () => getUI().environmentId;
@@ -114,7 +100,7 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
     saveRecords(list.map((a) => (a.id === id ? { ...a, ...update } : a)));
   }
 
-  function projects(environmentId = env()) {
+  function projects(exclusions, environmentId = env()) {
     return registry
       .get(native.projectAtoms.projectsAtom)
       .filter((p) => p.environmentId === environmentId && p.archivedAt == null && p.workspaceRoot)
@@ -123,45 +109,32 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
         environmentId: p.environmentId,
         name: p.title,
         path: p.workspaceRoot,
-        folders: memoryFolders(p.workspaceRoot, p.trackedFolders ?? []),
+        folders: memoryFolders(p.workspaceRoot, p.trackedFolders ?? [], exclusions?.get(p.id)),
       }));
   }
   // ChatView can render before the sidebar connects, or while it still
   // points at the previous environment. Keep all reads in one snapshot.
   function agents(environmentId = env()) {
     const saved = records(environmentId);
-    const available = new Map(projects(environmentId).map(p => [p.id, p]));
-    return saved.map(a => {
+    const exclusions = new Map(saved.map(a => [a.projectId, a.excludedFolders]));
+    const available = new Map(projects(exclusions, environmentId).map((p) => [p.id, p]));
+    return saved.map((a) => {
       const p = available.get(a.projectId);
-      if (!p) return { ...a, unavailable: true, folders: [], environmentId };
-      const excludedFolders = homeFolders(a, p.folders);
-      const folders = excludedFolders.length ? memoryFolders(p.path, p.folders, excludedFolders) : p.folders;
-      return { ...a, path: p.path, environmentId, folders, excludedFolders };
+      return p
+        ? { ...a, path: p.path, environmentId: p.environmentId, folders: p.folders }
+        : { ...a, unavailable: true, folders: [], environmentId };
     });
   }
   const agentById = (id) => agents().find((a) => a.id === id);
   const ref = (id) => ({ environmentId: env(), threadId: id });
-  function canOperate() {
-    return !!env() && native.canOperate(env());
-  }
-  function requireAccess() {
-    if (!canOperate()) throw new Error("This action is unavailable.");
-  }
-  function shownRef() {
-    const t = getUI().target;
-    if (t?.kind === "server" && t.threadRef) {
-      const { environmentId, threadId } = t.threadRef;
-      return { environmentId, threadId };
-    }
-    const d = t?.kind === "draft" && drafts.getState().getDraftSession(t.draftId);
-    return d ? { environmentId: d.environmentId, threadId: d.threadId } : null;
-  }
   function activeId() {
-    const shown = shownRef();
-    return shown && shown.environmentId === env() ? shown.threadId : null;
+    const t = getUI().target;
+    if (t?.kind === "server") return t.threadRef?.environmentId === env() ? t.threadRef.threadId : null;
+    const d = t?.kind === "draft" && drafts.getState().getDraftSession(t.draftId);
+    return d?.environmentId === env() ? d.threadId : null;
   }
   function threads(a, signalFor) {
-    if (!a || a.environmentId !== env() || a.unavailable) return [];
+    if (!a || a.unavailable) return [];
     const state = drafts.getState(),
       list = [],
       catalog = providers();
@@ -200,10 +173,6 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
         catalog.find((p) => p.enabled && p.status === "ready")?.instanceId ??
         catalog.find((p) => p.enabled)?.instanceId;
       const provider = providerOf(instanceId, catalog);
-      const running = row?.latestRun?.status === "running";
-      const pending = !!(row?.hasPendingApprovals || row?.hasPendingUserInput || row?.pendingSubagentRequest);
-      const sending = draft && state.sendingDraftsByThreadKey?.[draftId] !== undefined;
-      const canClose = canOperate && !running && !pending && !sending && (!row || native.canArchive(row.runtime));
       list.push({
         id,
         draftId: draft ? draftId : null,
@@ -217,13 +186,13 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
         time: row?.updatedAt || draft?.createdAt,
         latestRun: row?.latestRun,
         signal: row && signalFor ? signalFor(row) : null,
-        running,
-        canOperate,
-        canClose,
-        canArchive: !!row && canClose,
-        canDelete: canOperate && !sending,
+        running: row?.latestRun?.status === "running",
+        canArchive: !!row && canOperate && native.canArchive(row.runtime),
+        canDelete: draft
+          ? state.sendingDraftsByThreadKey?.[draftId] === undefined
+          : canOperate,
         question: !!row?.hasPendingUserInput,
-        pending,
+        pending: row?.hasPendingApprovals || row?.hasPendingUserInput,
       });
     }
     return list.sort((x, y) => Number(y.id === a.main) - Number(x.id === a.main));
@@ -271,104 +240,43 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
       .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
     return "assistant-citation=" + hash;
   }
-  // T3 remembers each timeline's position and each composer's own contents.
-  // Only pass route IDs. A citation jump is explicit and local to openThread.
-  async function navigate(source, draftId, replace = false, hash) {
-    const ui = getUI();
-    const atDestination = () => {
-      const current = shownRef();
-      return current && current.environmentId === source.environmentId && current.threadId === source.threadId;
-    };
-    if (!atDestination() || hash) {
-      const route = draftId ? { to: "/draft/$draftId", params: { draftId } }
-        : { to: "/$environmentId/$threadId", params: source };
-      await ui.router.navigate({
-        ...route, replace, resetScroll: false,
-        ...(hash && { hash, state: { assistantCitationActivation: crypto.randomUUID() } }),
-      });
+  async function openThread(id, replace = false, message) {
+    const destination = target(id),
+      ui = getUI();
+    const hash = typeof destination !== "string" && citationHash(destination, message);
+    if (activeId() !== id || hash) {
+      await ui.router.navigate(
+        typeof destination === "string"
+          ? { to: "/draft/$draftId", params: { draftId: destination }, replace }
+          : { to: "/$environmentId/$threadId", params: destination, replace,
+              ...(hash && { hash, resetScroll: false, state: { assistantCitationActivation: crypto.randomUUID() } }) }
+      );
     }
     ui.mobile(false);
-    for (let i = 0; i < 80 && env() === ui.environmentId && !atDestination(); i++) await sleep(25);
-    if (env() !== ui.environmentId || !atDestination()) throw new Error("T3 couldn't open this chat.");
+    for (let i = 0; i < 80 && activeId() !== id; i++) await sleep(25);
+    if (activeId() !== id) throw new Error("T3 couldn't open this chat.");
     changed();
   }
-  function shellFor({ environmentId, threadId }) {
-    if (native.shells.hiddenThreadKeysAtom &&
-        registry.get(native.shells.hiddenThreadKeysAtom).has(environmentId + "\0" + threadId))
-      throw new Error("Chat is no longer available.");
-    return registry.get(native.shells.threadShellsAtom)
-      .find(t => t.environmentId === environmentId && t.id === threadId);
-  }
-  // T3 unloads older settled threads on route changes. Ask its own family
-  // registry for one scoped lookup before treating an absent row as gone.
-  async function unlistedShell(source) {
-    const { families } = native;
-    if (!families?.readWithFamily) return;
-    const { environmentId, threadId } = source, primary = env();
-    return families.readWithFamily(registry, environmentId, threadId, () => {
-      const result = registry.get(families.familyAtom(environmentId, threadId));
-      if (env() !== primary || result.waiting || result._tag !== "Success")
-        throw new Error("Chat is no longer available.");
-      return shellFor(source);
-    });
-  }
-  // Source links can point to ordinary T3 chats. Never enroll them in a Home
-  // or relax target(), which also guards task references and composer edits.
-  async function openSource(threadId, environmentId = env(), message) {
-    const source = { environmentId, threadId };
-    const state = drafts.getState();
-    let row = shellFor(source);
-    const draftId = !row && state.getDraftIdByRef(source);
-    if (!row && !draftId) row = await unlistedShell(source);
-    const draft = draftId && state.getDraftSession(draftId);
-    if (row ? row.deletedAt || row.archivedAt :
-        !draft || draft.promotedTo || draft.threadId !== threadId || draft.environmentId !== environmentId)
-      throw new Error("Chat is no longer available.");
-    await navigate(source, draftId, false, !draftId && citationHash(source, message));
-  }
-  async function openThread(id, replace = false, message) {
-    const destination = target(id);
-    const draftId = typeof destination === "string" && destination;
-    await navigate(ref(id), draftId, replace, !draftId && citationHash(destination, message));
-    const agent = agents().find(a => a.closedChats?.includes(id) && a.chats.includes(id));
-    if (agent) patch(agent.id, { closedChats: agent.closedChats.filter(key => key !== id), fold: false });
-  }
-  async function openArchive() {
-    const ui = getUI();
-    await ui.router.navigate({ to: "/settings/archived" });
-    ui.mobile(false);
-  }
-  async function newChat(id, { main = false, replace = false } = {}) {
+  async function newChat(id) {
     const agent = agentById(id),
       ui = getUI();
     if (!agent || agent.unavailable) throw new Error("Restore this project in T3 first.");
-    requireAccess();
-    const state = drafts.getState();
-    const existing = new Set(Object.keys(state.draftThreadsByThreadKey ?? {}));
-    const origin = activeId();
-    const selection = selectedModel(agent.provider, providers(), state, native.defaults);
+    const selection = selectedModel(agent.provider, providers(), drafts.getState(), native.defaults);
     const opened = await ui.start(
       { environmentId: env(), projectId: agent.projectId },
       {
         myT3AgentKey: "agent:" + id + ":" + crypto.randomUUID(),
-        ...(replace && { replace }),
         envMode: "local",
         worktreePath: null,
       }
     );
-    const draft = opened?.draftId && drafts.getState().getDraftSession(opened.draftId);
-    if (!opened?.threadId || origin === opened.threadId || existing.has(opened.draftId) ||
-        env() !== agent.environmentId || draft?.environmentId !== env() || draft.projectId !== agent.projectId ||
-        draft.threadId !== opened.threadId || draft.promotedTo)
+    if (!opened?.threadId || env() !== agent.environmentId)
       throw new Error("The new draft couldn't be opened.");
-    requireAccess();
     const a = agentById(id);
-    if (!a || a.unavailable || a.projectId !== agent.projectId || a.path !== agent.path)
-      throw new Error("This agent has been removed.");
-    if (a.chats.includes(opened.threadId)) throw new Error("The new draft couldn't be opened.");
+    if (!a) throw new Error("This agent has been removed.");
     patch(id, {
-      chats: [...a.chats, opened.threadId],
-      main: !a.main || (main && a.main === agent.main) ? opened.threadId : a.main,
+      chats: [...new Set([...a.chats, opened.threadId])],
+      main: a.main || opened.threadId,
       fold: false,
     });
     if (selection)
@@ -380,28 +288,8 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
   }
   async function openAgent(id) {
     const a = agentById(id);
-    const chat = threads(a).find(row => row.id === a.main);
-    if (!chat) {
-      // A first send can briefly leave neither a draft nor a server shell.
-      const state = drafts.getState();
-      const draft = a?.main && state.getDraftIdByRef(ref(a.main));
-      if (draft && (state.getDraftSession(draft)?.promotedTo || state.sendingDraftsByThreadKey?.[draft]))
-        throw new Error("Chat changed.");
-      if (a?.main && !a.unavailable && a.chats.includes(a.main) && !draft && !shellFor(ref(a.main))) {
-        const row = await unlistedShell(ref(a.main));
-        const latest = agentById(id);
-        if (!latest || latest.unavailable || latest.main !== a.main || !latest.chats.includes(a.main) ||
-            latest.projectId !== a.projectId || latest.path !== a.path || latest.environmentId !== a.environmentId)
-          throw new Error("Chat changed.");
-        if (row && !row.deletedAt && !row.archivedAt) {
-          if (row.projectId !== a.projectId || row.lineage?.parentThreadId || row.delegatedFrom)
-            throw new Error("Chat is no longer available.");
-          if (latest.fold) patch(id, { fold: false });
-          return navigate(ref(a.main));
-        }
-      }
-      return newChat(id, { main: true });
-    }
+    const [chat] = threads(a);
+    if (!chat) return newChat(id);
     if (a.fold) patch(id, { fold: false });
     await openThread(chat.id);
   }
@@ -410,17 +298,14 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
     const agent = agentById(a.id);
     const rows = threads(agent);
     const chat = rows.find((t) => t.id === id);
-    if (!chat || agent.projectId !== a.projectId || agent.path !== a.path)
-      throw new Error("Chat is no longer available.");
+    if (!chat || agent.projectId !== a.projectId) throw new Error("Chat is no longer available.");
     return { agent, rows, chat };
   }
   const closing = new Set();
   function makeMain(a, id) {
     if (closing.has(id)) throw new Error("This action is unavailable.");
-    const { agent } = checkedChat(a, id);
-    requireAccess();
-    patch(a.id, { main: id, fold: false,
-      ...(agent.closedChats && { closedChats: agent.closedChats.filter(key => key !== id) }) });
+    checkedChat(a, id);
+    patch(a.id, { main: id, fold: false });
   }
 
   async function closeChat(a, selected, action) {
@@ -433,25 +318,22 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
     }
   }
 
-  // A local close is reversible, even for an unsent draft. Archive remains
-  // native, including its confirmation, Undo and Settings restore behavior.
+  // The menu, confirmation and navigation can all outlive the selected draft.
+  // Never turn a draft discard into a server delete, even if a send just finished.
   async function performClose(a, selected, action) {
     const archive = action === "archive";
-    const close = action === "close";
-    const main = a.main === selected.id;
-    if (!archive && !close && action !== "delete") throw new Error("This action is unavailable.");
-    if ((close && !main) || (action === "delete" && main)) throw new Error("Chat changed.");
+    if (!archive && action !== "delete") throw new Error("This action is unavailable.");
     const check = () => {
       const { agent, rows, chat } = checkedChat(a, selected.id);
-      if ((agent.main === chat.id) !== main || chat.draftId !== selected.draftId)
+      if (agent.main === chat.id || chat.draftId !== selected.draftId)
         throw new Error("Chat changed.");
-      if (!(archive ? chat.canArchive : close ? chat.canClose : chat.canDelete))
+      if (!(archive ? chat.canArchive : chat.canDelete))
         throw new Error("This action is unavailable.");
       return rows;
     };
     let rows = check();
     const ui = getUI();
-    if (!close && (archive ? ui.confirmArchive : ui.confirmDelete !== false)) {
+    if (archive ? ui.confirmArchive : ui.confirmDelete !== false) {
       const message = archive
         ? 'Archive thread "{title}"?'
         : selected.draftId
@@ -465,46 +347,39 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
       if (!ok) return;
       rows = check();
     }
-    // Move first to avoid T3 opening the ordinary project's draft. Never
-    // promote a different topic to main. Background actions leave focus alone.
-    let replacement;
+    // T3 otherwise opens a project draft or an unrelated chat on active-thread
+    // removal. Use replace so Back cannot return to the closed chat.
+    const fallback = rows.find((t) => t.id !== selected.id);
+    const switchChat = !!fallback && activeId() === selected.id;
+    if (switchChat) {
+      await openThread(fallback.id, true);
+      check();
+    }
+    if (selected.draftId) {
+      // Keep the ID for native Undo. T3 owns draft contents and attachments.
+      native.discardDraft(selected.draftId);
+      return;
+    }
+    const op = archive ? getUI().archiveThread : getUI().deleteThread;
     try {
-      if (activeId() === selected.id) {
-        const other = !main && rows.find(t => t.id !== selected.id && !a.closedChats?.includes(t.id));
-        if (other) {
-          replacement = other.id;
-          await openThread(replacement, true);
-        } else {
-          replacement = await newChat(a.id, { replace: true });
-        }
-        check();
-      }
-      if (!close) {
-        if (selected.draftId) {
-          // Preserve membership for native draft Undo.
-          native.discardDraft(selected.draftId);
-          return;
-        }
-        const op = archive ? getUI().archiveThread : getUI().deleteThread;
-        const result = await op(ref(selected.id));
-        if (result?._tag !== "Success") throw new Error(errorText(result?.cause));
-      }
+      const result = await op(ref(selected.id));
+      if (result?._tag !== "Success") throw new Error(errorText(result?.cause));
     } catch (error) {
-      if (replacement && env() === a.environmentId && activeId() === replacement &&
-          threads(agentById(a.id)).some(t => t.id === selected.id))
+      if (
+        switchChat &&
+        env() === a.environmentId &&
+        activeId() === fallback.id &&
+        threads(agentById(a.id)).some((t) => t.id === selected.id)
+      )
         await openThread(selected.id, true);
       throw error;
     }
-    if (env() !== a.environmentId) return;
-    const agent = agentById(a.id);
-    if (!agent || agent.projectId !== a.projectId) return;
-    if (main && agent.main === selected.id) {
-      patch(a.id, {
-        main: replacement ?? null,
-        ...(close && { closedChats: [...new Set([...(agent.closedChats ?? []), selected.id])] }),
-      });
-    } else if (action === "delete" && agent.main !== selected.id) {
-      patch(a.id, { chats: agent.chats.filter(id => id !== selected.id) });
+    // Archive leaves the thread ID in the local index. The shell returning
+    // through Undo or Settings makes it visible under the very same agent.
+    if (!archive && env() === a.environmentId) {
+      const agent = agentById(a.id);
+      if (agent && agent.projectId === a.projectId && agent.main !== selected.id)
+        patch(a.id, { chats: agent.chats.filter((id) => id !== selected.id) });
     }
   }
   function remove(id) {
@@ -522,7 +397,9 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
       : native.command(registry, op, request, opts));
     if (res?._tag !== "Success") {
       const cause = res?.cause?.reasons?.find((r) => r.error)?.error ?? res?.cause;
-      throw Object.assign(new Error(errorText(res?.cause)), { failure: cause?.failure });
+      const error = new Error(errorText(res?.cause));
+      error.failure = cause?.failure;
+      throw error;
     }
     if (env() !== environmentId) throw new Error("Environment changed. Check the project in T3.");
     return res.value;
@@ -548,7 +425,6 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
   async function save(input) {
     const environmentId = env();
     if (!environmentId || input.environmentId !== environmentId) throw new Error("Environment changed.");
-    requireAccess();
     const previous = input.id && agentById(input.id);
     if (input.id && (!previous || previous.projectId !== input.projectId))
       throw new Error("Reopen agent settings.");
@@ -567,7 +443,6 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
       if ((await read({ environmentId, path: workspaceRoot })) !== null) {
         throw new Error("This folder already has AGENTS.md. Add it as a project in T3 first.");
       }
-      requireAccess();
       await run(
         files.create,
         {
@@ -585,7 +460,6 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
       for (let i = 0; i < 120 && !lookup(); i++) await sleep(50);
     }
     function validate() {
-      requireAccess();
       const project = lookup();
       if (!project || environmentId !== env() || pathKey(project.path) !== pathKey(input.path)) {
         throw new Error("Project unavailable or moved. Check the folder in T3.");
@@ -594,10 +468,7 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
       if (input.id) {
         const agent = saved.find(a => a.id === input.id);
         if (!agent) throw new Error("This agent has been removed.");
-        const stale = input.originalIncludedFolders
-          ? JSON.stringify(input.originalIncludedFolders) !== JSON.stringify(agent.includedFolders)
-          : input.originalExcludedFolders && JSON.stringify(input.originalExcludedFolders) !== JSON.stringify(agent.excludedFolders ?? []);
-        if (stale || (input.originalIncludedFolders === null && Array.isArray(agent.includedFolders)))
+        if (input.originalExcludedFolders && JSON.stringify(input.originalExcludedFolders) !== JSON.stringify(agent.excludedFolders ?? []))
           throw new Error("Linked folders changed in T3. Reopen to review them.");
       }
       if (saved.some((a) => a.id !== input.id && a.projectId === projectId))
@@ -635,14 +506,7 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
     }
     validate();
     const id = previous?.id || crypto.randomUUID();
-    const optIn = !previous || Array.isArray(previous.includedFolders) ||
-      (input.originalIncludedFolders === null && Array.isArray(input.includedFolders));
-    const included = [...new Set([
-      ...(input.includedFolders ?? previous?.includedFolders ?? []),
-      ...input.folders.map(f => f.path),
-    ].map(pathKey))].filter(path => !excludedFolders.includes(path)).sort();
     const fields = {
-      ...(optIn && { includedFolders: included }),
       name: input.name,
       avatar: input.avatar,
       provider: input.provider,
@@ -657,7 +521,7 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
     try {
       await newChat(id);
     } catch (error) {
-      toast("Home Agent created. " + error.message);
+      toast("Agent created. " + error.message);
     }
   }
 
@@ -685,7 +549,7 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
     if (!before.includes(text))
       d.setPrompt(dest, before + (before && !before.endsWith("\n") ? "\n" : "") + text + "\n");
     requestAnimationFrame(() =>
-      /** @type {HTMLElement} */ (document.querySelector('[data-workspace-area="composer"] [contenteditable="true"]'))?.focus()
+      document.querySelector('[data-workspace-area="composer"] [contenteditable="true"]')?.focus()
     );
   }
   function messages(id) {
@@ -709,47 +573,42 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
     const { instanceId } = target;
     return { ...ctx, ...providerScope(instanceId), thread: { ...ctx.thread, provider, instanceId } };
   }
-  // File-change hints use absolute paths. Compare only provider-relative
-  // suffixes with T3's "~" aliases, never use an event as a path to read.
+  // A native edit reports an absolute path while T3 may use "~". Compare
+  // only the provider-relative suffix. A hint is never a path to open.
   function memoryKey(path, provider) {
     if (typeof path !== "string") return;
-    const suffix = provider === "claude"
+    const pattern = provider === "claude"
       ? /(?:^|\/)(projects\/[^/]+\/memory\/[^/]+\.md)$/i
       : /(?:^|\/)(memories(?:_v2)?\/(?:memory\.md|extensions\/ad_hoc\/notes\/[^/]+\.md))$/i;
-    return path.replaceAll("\\", "/").match(suffix)?.[1].toLowerCase();
+    return path.replaceAll("\\", "/").match(pattern)?.[1].toLowerCase();
   }
+
+  // Subscribe to the running chat's existing projection, without loading history.
   function watchMemoryWrites(chat, notify) {
-    const run = chat.latestRun?.runId;
-    if (!run || !["claude", "codex"].includes(chat.provider)) return () => {};
-    const source = ref(chat.id);
-    const atom = native.detail.quietThreadAtom(source);
+    const atom = native.detail.quietThreadAtom(ref(chat.id));
+    const runId = chat.latestRun.runId;
     const seen = new Set();
     let previous;
     function check() {
-      if (env() !== source.environmentId) return;
       const items = registry.get(atom)?.projection?.turnItems;
       if (!items || items === previous) return;
       previous = items;
-      // The final run refresh covers older events outside this streaming window.
-      const changed = new Set();
-      for (let i = items.length - 1; i >= Math.max(0, items.length - 32); i--) {
+      // Limit work on streaming updates. Run completion covers older or omitted items.
+      for (let i = items.length - 1; i >= 0 && i >= items.length - 32; i--) {
         const item = items[i];
-        if (item.type !== "file_change" || item.runId !== run || item.status !== "completed" ||
+        if (item.type !== "file_change" || item.runId !== runId || item.status !== "completed" ||
             seen.has(item.id)) continue;
         const paths = [item.fileName, ...(item.changes ?? []).flatMap(c => [c.path, c.oldPath])];
-        for (const path of paths) {
-          const key = memoryKey(path, chat.provider);
-          if (key) {
-            changed.add(key);
-            seen.add(item.id);
-          }
-        }
+        const keys = paths.map(path => memoryKey(path, chat.provider)).filter(Boolean);
+        if (!keys.length) continue;
+        seen.add(item.id);
+        notify(keys);
       }
-      if (changed.size) notify([...changed]);
     }
     check();
     return registry.subscribe(atom, check);
   }
+
   async function memories(signal, ctx = current(), probe) {
     if (!ctx) return [];
     const a = ctx.agent;
@@ -787,6 +646,8 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
       readFile: (input) => run(files.readFile, input, ctx.environmentId, true),
       listEntries: (input) => run(files.listEntries, input, ctx.environmentId, true),
     });
+    // Reused entries are the same objects. A quiet directory check needn't
+    // make the panel hash every body and rebuild its current view.
     if (probe && rows.length === probe.previous.length && rows.every((row, i) => {
       const old = probe.previous[i];
       return row.path === old.path && row.name === old.name && row.error === old.error &&
@@ -794,11 +655,9 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
     })) return probe.previous;
     return rows.map((r, i) => ({ ...r, home: i === 0 }));
   }
-  const desktop = /** @type {Window & {desktopBridge?: {pickFolder?: () => Promise<string|null>}}} */ (window).desktopBridge;
   return {
     store,
     run,
-    canOperate,
     serverConfig: config,
     providerScope,
     agents,
@@ -807,7 +666,6 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
       return env();
     },
     activeId,
-    shownRef,
     current,
     threads,
     save,
@@ -815,8 +673,6 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
     newChat,
     openAgent,
     openThread,
-    openSource,
-    openArchive,
     patch,
     makeMain,
     closeChat,
@@ -835,7 +691,7 @@ function createData(native, getUI, changed, toast, { readMemories, memoryFolders
       const h = config()?.homeDirectory;
       return h ? h + "/.t3/agents" : "";
     },
-    browse: desktop?.pickFolder ? () => desktop.pickFolder() : undefined,
+    browse: window.desktopBridge?.pickFolder ? () => window.desktopBridge.pickFolder() : undefined,
     openFolder: (a) =>
       run(
         native.shell.openInEditor,

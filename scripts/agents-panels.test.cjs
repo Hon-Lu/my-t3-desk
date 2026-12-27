@@ -2425,6 +2425,252 @@ test("an unavailable alternative leaves the original memory usable and a newly e
   assert.match(host.textContent, /按项目分组/);
 });
 
+function memoryClock(t) {
+  const f = dock(t), { api, ctx, panels } = f;
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1800000000000 });
+  ctx.thread.instanceId = "work";
+  ctx.thread.latestRun = { runId: "r1", status: "running" };
+  ctx.threads = [ctx.thread];
+  const notes = [];
+  let reads = 0, write;
+  api.memories = async () => {
+    reads++;
+    return [{ name: "Home", path: ctx.agent.path, entries: structuredClone(notes) }];
+  };
+  api.watchMemoryWrites = (chat, notify) => {
+    assert.equal(chat.id, ctx.thread.id);
+    assert.equal(write, undefined);
+    write = notify;
+    return () => { write = undefined; };
+  };
+  const tick = async ms => { t.mock.timers.tick(ms); await Promise.resolve(); };
+  return { ...f, tick, notes, observe: () => panels.observe(ctx), reads: () => reads,
+    watching: () => !!write, write: (key = "note.md") => write([key]) };
+}
+
+test("memory write bursts refresh an open panel mid-run and merge with the final reply", async t => {
+  const { ctx, host, show, tick, notes, observe, reads, watching, write } = memoryClock(t);
+  show("memory");
+  await tick(0);
+  notes.push(entry("new-note", Date.now()));
+  write();
+  write();
+  await tick(1000);
+  assert.equal(observe(), "new");
+  assert.ok(host.find("Test new-note"));
+  assert.equal(reads(), 2);
+  host.find("Test new-note").click();
+  assert.equal(observe(), false);
+  notes[0].body = "Edited note";
+  write();
+  ctx.thread.latestRun.status = "completed";
+  observe();
+  assert.equal(watching(), false);
+  await tick(2000);
+  assert.equal(observe(), "updated");
+  assert.match(host.textContent, /Edited note/);
+  assert.equal(reads(), 3);
+  await tick(10000);
+  assert.equal(reads(), 3);
+});
+
+test("matching background runs refresh a collapsed Memory pin once, even without file events", async t => {
+  const { ctx, tick, notes, observe, reads, show, host } = memoryClock(t);
+  ctx.thread.provider = "codex";
+  const chat = { ...ctx.thread, id: "other", latestRun: { runId: "r2", status: "running" } };
+  const unrelated = { ...chat, id: "other-account", instanceId: "private", latestRun: null };
+  ctx.threads.push(chat, unrelated);
+  show("tasks");
+  await tick(0);
+  unrelated.latestRun = { runId: "r3", status: "completed" };
+  observe();
+  await tick(1500);
+  assert.equal(reads(), 1);
+  notes.push(entry("background", 3500));
+  chat.latestRun.status = "completed";
+  for (let i = 0; i < 10; i++) observe();
+  await tick(1000);
+  assert.equal(reads(), 1, "a normal reply doesn't immediately re-read the Codex index");
+  await tick(12500);
+  await tick(15000);
+  assert.equal(observe(), "new");
+  assert.ok(host.find("Inbox"));
+  await tick(3000);
+  assert.equal(reads(), 2);
+});
+
+test("memory changes during a read schedule exactly one follow-up and never cross accounts", async t => {
+  const { api, ctx, tick, observe, watching, write, panels } = memoryClock(t);
+  const pending = [];
+  api.memories = signal => new Promise(resolve => pending.push({ signal, resolve }));
+  observe();
+  write();
+  write();
+  await tick(2000);
+  assert.equal(pending.length, 1);
+  pending[0].resolve([{ ...sources[0], entries: [] }]);
+  await tick(0);
+  await tick(2000);
+  assert.equal(pending.length, 2);
+  ctx.memoryAccount = "switched";
+  observe();
+  assert.equal(pending[1].signal.aborted, true);
+  pending[1].resolve([sources[0]]);
+  pending[2].resolve([{ ...sources[0], entries: [] }]);
+  await tick(0);
+  assert.equal(observe(), false);
+  write();
+  panels.destroy();
+  assert.equal(watching(), false);
+  await tick(60000);
+  assert.equal(pending.length, 3);
+});
+
+test("hidden memory changes wait for visibility, reopening and focus bypass the old ten-second cache", async t => {
+  const { show, tick, notes, observe, reads, write } = memoryClock(t);
+  show("tasks");
+  await tick(0);
+  document.visibilityState = "hidden";
+  notes.push(entry("changed", 3500));
+  write();
+  await tick(600);
+  assert.equal(reads(), 1);
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  window.dispatchEvent(new Event("focus"));
+  await tick(0);
+  assert.equal(observe(), "new");
+  assert.equal(reads(), 2);
+  notes[0].body = "Updated while away";
+  await tick(2000);
+  show("memory");
+  await tick(0);
+  assert.equal(observe(), "updated");
+  assert.equal(reads(), 3);
+  await tick(2000);
+  window.dispatchEvent(new Event("focus"));
+  await tick(0);
+  assert.equal(reads(), 4);
+});
+
+test("silent writes get a faster fallback only while the Memory panel has focus", async t => {
+  const { tick, notes, observe, reads, show } = memoryClock(t);
+  let focused = true;
+  document.hasFocus = () => focused;
+  show("memory");
+  await tick(0);
+  notes.push(entry("external", Date.now()));
+  await tick(15000);
+  assert.equal(observe(), "new");
+  assert.equal(reads(), 2);
+  focused = false;
+  await tick(15000);
+  focused = true;
+  show("tasks");
+  await tick(15000);
+  assert.equal(reads(), 2);
+  await tick(15000);
+  assert.equal(reads(), 3);
+});
+
+test("browsing another provider detaches the original writer and ignores its pending signals", async t => {
+  const { api, ctx, host, show, tick, observe, reads, watching, write } = memoryClock(t);
+  api.alternateMemory = current => ({
+    ...current, thread: { ...current.thread, provider: "codex", instanceId: "alternate" },
+  });
+  show("memory");
+  await tick(0);
+  write();
+  host.find("View Codex memories").click();
+  await tick(0);
+  assert.equal(watching(), false);
+  ctx.thread.latestRun.status = "completed";
+  observe();
+  await tick(2000);
+  assert.equal(reads(), 2);
+  const other = { id: "other", provider: "codex", instanceId: "alternate", latestRun: null };
+  ctx.threads.push(other);
+  observe();
+  other.latestRun = { runId: "r3", status: "completed" };
+  observe();
+  await tick(1000);
+  assert.equal(reads(), 2);
+  await tick(12000);
+  await tick(15000);
+  assert.equal(reads(), 3);
+});
+
+test("steady conversation coalesces full scans and doesn't starve a silent edit", async t => {
+  const { api, ctx, tick, notes, observe, show, host } = memoryClock(t);
+  const calls = [];
+  const read = api.memories;
+  api.memories = (signal, target, probe) => {
+    calls.push(probe ? "probe" : "full");
+    return probe ? probe.previous : read(signal, target);
+  };
+  show("memory");
+  await tick(0);
+  notes.push(entry("missed", Date.now()));
+  calls.length = 0;
+  for (let i = 0; i < 12; i++) {
+    ctx.thread.latestRun = { runId: "done" + i, status: "completed" };
+    observe();
+    await tick(1000);
+    await tick(4000);
+    if (i === 5) assert.equal(observe(), "new");
+  }
+  const full = calls.filter(type => type === "full").length;
+  assert.ok(full > 0 && full <= 3, "at most three automatic full reads per minute");
+  assert.ok(calls.includes("probe"));
+  host.find("Refresh Memory").click();
+  assert.equal(calls.at(-1), "full");
+  assert.equal(calls.filter(type => type === "full").length, full + 1);
+});
+
+test("an off-cycle full scan restarts the idle deadline for silent same-name edits", async t => {
+  const { api, ctx, tick, notes, observe } = memoryClock(t);
+  const read = api.memories;
+  api.memories = (signal, target, probe) => probe ? probe.previous : read(signal, target);
+  notes.push(entry("existing", 1000));
+  observe();
+  await tick(0);
+  await tick(45000);
+  ctx.thread.latestRun.status = "completed";
+  observe();
+  await tick(1000);
+  notes[0].body = "Updated without a file event";
+  await tick(14000);
+  assert.equal(observe(), false);
+  await tick(45000);
+  assert.equal(observe(), "updated");
+});
+
+test("a quiet turn check never replaces or loses a write hint, even during a read", async t => {
+  const { api, ctx, observe, tick, write } = memoryClock(t);
+  const probes = [];
+  let resolve;
+  api.memories = async (signal, target, probe) => {
+    probes.push(probe);
+    if (probes.length === 2) await new Promise(done => { resolve = done; });
+    return [{ ...sources[0], entries: [] }];
+  };
+  observe();
+  await tick(0);
+  write("one.md");
+  write("two.md");
+  await tick(1000);
+  assert.deepEqual([...probes[1].changed].sort(), ["one.md", "two.md"]);
+  write("three.md");
+  ctx.thread.latestRun.status = "completed";
+  observe();
+  resolve();
+  await tick(0);
+  await tick(0);
+  await tick(3000);
+  assert.equal(probes.length, 3);
+  assert.deepEqual([...probes[2].changed], ["three.md"]);
+});
+
 test("an active agent observes memory in the background, sharing a scan across tabs and chats", async (t) => {
   const { api, ctx, host, panels, show } = dock(t);
   t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 1800000000000 });
@@ -3369,579 +3615,4 @@ test("a failed @ or a delayed reference to an earlier version leaves the current
   host.find("Reference in Friday checks").click();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(panels.observe(ctx), false);
-});
-
-test("Home coalesces live memory writes, refreshes once more after the run and releases the watcher", async t => {
-  const { api, ctx, panels } = dock(t);
-  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: 1800000000000 });
-  const probes = [];
-  let push, closed = 0;
-  ctx.thread.latestRun = { runId: "working", status: "running" };
-  api.watchMemoryWrites = (thread, callback) => {
-    assert.equal(thread.id, ctx.thread.id);
-    push = callback;
-    return () => { closed++; };
-  };
-  api.memories = async (_, target, probe) => {
-    probes.push(probe);
-    return structuredClone(sources);
-  };
-  panels.observe(ctx);
-  await Promise.resolve();
-  push(["one"]);
-  push(["two"]);
-  t.mock.timers.tick(1799);
-  assert.equal(probes.length, 1);
-  t.mock.timers.tick(1);
-  await Promise.resolve();
-  assert.deepEqual([...probes[1].changed], ["one", "two"]);
-  ctx.thread.latestRun.status = "completed";
-  panels.observe(ctx);
-  t.mock.timers.tick(1800);
-  await Promise.resolve();
-  assert.equal(closed, 1);
-  assert.equal(probes.length, 3);
-  panels.observe(null);
-  t.mock.timers.tick(60000);
-  assert.equal(probes.length, 3);
-  assert.equal(closed, 1);
-});
-
-function homeDock(t) {
-  const f = dock(t);
-  const { ctx, api, panels, show, host } = f;
-  Object.assign(ctx.agent, { environmentId: ctx.environmentId, projectId: "home", chats: ["chat", "old"], folders: [] });
-  ctx.threads = [ctx.thread, { id: "old", title: "Old topic" }];
-  let notify;
-  const state = { view: { updated: "first", rules: [], jobs: [], history: [] }, guard: "scope" };
-  const calls = [];
-  const runtime = {
-    state: () => state, available: () => !state.offline,
-    observe: () => calls.push("observe"),
-    permissions: agent => calls.push(["permissions", agent.id]),
-    act: async (_, message) => calls.push(message),
-    report: async (_, id, offset) => { calls.push(["report", id, offset]); return { text: "full text", next: null }; },
-    page: async (_, ...params) => { calls.push(params); return []; },
-  };
-  Object.assign(api, {
-    locale: () => "en",
-    openThread: id => calls.push(["chat", id]), openSource: (...args) => calls.push(["source", ...args]),
-    openTasks: async (_, target) => panels.openWork(target),
-    reference: (...args) => calls.push(["reference", ...args]),
-  });
-  const home = require("../src/agents/home.cjs").createHome(api, {}, {
-    createHomeRuntime(_, __, ___, changed) { notify = changed; return runtime; },
-  });
-  let version = 0;
-  function update(view, revoke = false) {
-    state.view = view ? { ...state.view, ...view, updated: ++version } : null;
-    notify(ctx.agent, state, revoke);
-    show("tasks");
-  }
-  const settle = async () => { await new Promise(resolve => setImmediate(resolve)); show("tasks"); };
-  const action = name => host.querySelectorAll("[data-mta-branch]").find(el => el["data-action"] === name);
-  const rule = {
-    id: "rule", state: "draft", revision: 2, digest: "safe-digest", origin: { thread: "old" },
-    config: { title: "Daily checks", project: "tasks", name: "Checks", path: "D:/Checks",
-      engine: "workflow", trigger: "daily", time: "09:00", weekdays: [1, 3, 5], readerName: "local-records",
-      access: "Read only reports/*.csv", delivery: "report",
-      reader: "async function read({cwd}) {\n  // </pre><img src=x>\n  return {events: []};\n}" },
-  };
-  const job = {
-    id: "job", ruleId: rule.id, origin: rule.origin, revision: 2, version: 4, state: "completed",
-    at: Date.now(), title: rule.config.title, name: rule.config.name, engine: "workflow", delivery: "report",
-    workflowRun: "run45", reply: { id: "reply", rev: 7, summary: "Program report", truncated: true },
-  };
-  return { ...f, home, state, runtime, update, calls, action, settle, rule, job };
-}
-
-test("ordinary chats keep the T3 composer clear and add neither task records nor extra requests", t => {
-  const { ctx, home, host, calls, storage, show } = homeDock(t);
-  home.sync(ctx, [[ctx.agent, ctx.threads]]);
-  show("tasks");
-  assert.deepEqual(calls, ["observe"]);
-  assert.equal(storage.size, 0);
-  assert.equal(host.find("dialog"), undefined);
-  assert.doesNotMatch(host.textContent, /GitLab|Work & rules|undefined/);
-});
-
-test("one task owns the proposal, requests and retries across Home chats without changing saved deliveries", t => {
-  const { ctx, model, messages, panels, host, rule, job, update, storage, api } = homeDock(t);
-  messages.push(first, second);
-  const task = model.change(ctx, model.change(ctx, input, "create", first), "link", second);
-  const before = model.tasks(ctx);
-  rule.config.taskId = task.id;
-  update({ rules: [rule], jobs: [job, { ...job, id: "retry", request: "stop", state: "running" }] });
-  assert.equal(panels.count(), 1);
-  assert.equal(host.find("Inbox")["aria-label"], "Inbox (1)");
-  assert.equal(host.find("Working")["aria-label"], "Working (0)");
-  assert.equal(host.querySelectorAll(".mta-p-record").length, 1);
-  host.find(task.title).click();
-  assert.ok(host.find("Previous versions"));
-  assert.match(host.textContent, /Workflow · Daily checks · v2/);
-  assert.match(host.textContent, /Requested · stop/);
-  assert.ok(!host.find("dialog"));
-  assert.deepEqual(model.tasks(ctx), before);
-  assert.doesNotMatch(JSON.stringify([...storage]), /local-records|Program report|safe-digest/);
-  api.locale = () => "zh";
-  update({ rules: [{ ...rule, state: "enabled", trusted: true }], jobs: [job] });
-  assert.equal(panels.count(), 0);
-  assert.match(host.textContent, /工作流 · Daily checks · v2/);
-  assert.match(host.textContent, /Program report/);
-  assert.deepEqual(model.tasks(ctx), before);
-});
-
-test("Workflow requires a full inert preview, explicit trust and a fresh confirmed enable for the exact revision", async t => {
-  const { update, host, calls, action, rule, settle, panels, storage } = homeDock(t);
-  rule.config.file = "reports/today.json";
-  rule.config.sample = JSON.stringify({ events: [{ key: "id", text: "An example" }] });
-  rule.overlap = true;
-  rule.migration = true;
-  rule.state = "paused";
-  rule.config.reader += "\n// " + "x".repeat(16000) + " end";
-  update({ rules: [rule] });
-  host.find(rule.config.title).click();
-  assert.match(host.textContent, /Read only reports/);
-  assert.match(host.textContent, /reports\/today.json/);
-  assert.doesNotMatch(host.textContent, /An example/);
-  host.find("Sample data").click();
-  assert.match(host.textContent, /An example/);
-  host.find("Sample data").click();
-  assert.match(host.textContent, /Mon Wed Fri · 09:00/);
-  assert.match(host.textContent, /Paused for migration/);
-  assert.match(host.textContent, /duplicate work/);
-  assert.doesNotMatch(host.textContent, /<img|undefined|GitLab|Model unverified/);
-  assert.equal(action("enable"), undefined);
-  assert.equal(action("trust"), undefined);
-  host.find("Review full source · local-records").click();
-  assert.equal(host.find("pre").textContent, rule.config.reader);
-  assert.equal(host.find("img"), undefined);
-  assert.match(host.textContent, /file and network permissions. It is not sandboxed/);
-  const check = host.find("input");
-  assert.equal(check.checked, false);
-  assert.equal(action("trust").disabled, true);
-  action("trust").click();
-  assert.deepEqual(calls, []);
-  check.checked = true;
-  check.dispatchEvent(new Event("change"));
-  assert.equal(action("trust").disabled, false);
-  const stale = action("trust");
-  panels.suspend();
-  await settle();
-  assert.equal(host.find("input").checked, false);
-  stale.click();
-  assert.deepEqual(calls, []);
-  host.find("input").checked = true;
-  host.find("input").dispatchEvent(new Event("change"));
-  action("trust").click();
-  action("trust").click();
-  await settle();
-  assert.deepEqual(calls.map(c => c.action), ["trust"]);
-  assert.equal(calls[0].digest, rule.digest);
-  assert.equal(action("enable"), undefined);
-  update({ rules: [{ ...rule, trusted: true }] });
-  assert.equal(action("enable").title, "Publish");
-  action("enable").click();
-  assert.equal(calls.length, 1);
-  const prior = action("confirm-enable");
-  update({ rules: [{ ...rule, revision: 3, digest: "changed" }] });
-  prior.click();
-  assert.equal(calls.length, 1);
-  assert.equal(action("enable"), undefined);
-  assert.equal(host.find("pre"), undefined);
-  update({ rules: [{ ...rule, revision: 3, digest: "changed", trusted: true }] });
-  action("enable").click();
-  action("confirm-enable").click();
-  await settle();
-  assert.deepEqual(calls[1], { id: rule.id, digest: "changed", revision: 3, action: "enable", mode: undefined });
-  assert.doesNotMatch(JSON.stringify([...storage]), /local-records|reports|changed/);
-});
-
-test("workflow decisions are bound to the question and run shown, with no accidental source chat or repeated click", async t => {
-  const { update, host, calls, action, job, settle, panels, home, ctx } = homeDock(t);
-  const pending = { ...job, state: "running", question: "Share this batch?", needs: "Share this batch?", reply: null,
-    batch: { id: "input45", source: "export.json", text: "pending-01 <a>review me</a>" } };
-  update({ jobs: [pending] });
-  await home.open(ctx.agent, "jobs", job.id);
-  assert.equal(panels.count(), 1);
-  assert.equal(host.find("Open thread"), undefined);
-  assert.doesNotMatch(host.textContent, /undefined|Requested model|Model unverified/);
-  assert.match(host.textContent, /pending-01 <a>review me<\/a>/);
-  assert.match(host.textContent, /export\.json/);
-  action("approve").click();
-  const old = action("confirm-approve");
-  update({ jobs: [{ ...pending, question: "Share new batch?", workflowRun: "run46",
-    batch: { ...pending.batch, id: "input46", text: "pending-02" } }] });
-  old.click();
-  assert.deepEqual(calls, []);
-  action("approve").click();
-  action("confirm-approve").click();
-  await settle();
-  assert.deepEqual(calls[0], { action: "approve", id: job.id, revision: 2, question: "Share new batch?",
-    workflowRun: "run46", batchId: "input46", digest: undefined, mode: undefined });
-  action("decline").click();
-  await settle();
-  assert.equal(calls[1].action, "decline");
-  assert.equal(calls[1].question, "Share new batch?");
-  update({ jobs: [job] });
-  assert.equal(panels.count(), 0);
-  assert.equal(action("approve"), undefined);
-  assert.match(host.textContent, /Program report/);
-  assert.match(host.textContent, /Rule v2 · Run v4 · Reply 7/);
-});
-
-test("each job loads only its own report, rule runs and events, and ignores delayed reads after revocation", async t => {
-  const { host, update, settle, runtime, rule, job, calls, storage, action } = homeDock(t);
-  const jobs = [job], history = [{ id: job.id, event: "Latest delivery", at: job.at }];
-  for (let index = 1; index < 20; index++) {
-    jobs.push({ ...job, id: "another" + index, ruleId: "other", title: "Other", at: job.at - index });
-    history.push({ id: jobs[index].id, event: "Other event", at: job.at - index });
-  }
-  update({ rules: [{ ...rule, state: "enabled", trusted: true }], jobs, history });
-  assert.equal(host.querySelectorAll(".mta-p-record").length, 2);
-  host.find(job.title).click();
-  assert.deepEqual(calls, []);
-  const older = { ...job, id: "older", at: job.at - 5000 };
-  runtime.page = async (_, section, offset, id) => {
-    calls.push([section, offset, id]);
-    if (section === "history") return [{ id: job.id, event: "First event", at: job.at - 500 }];
-    return [older, { ...job, redacted: true, id: "redacted", title: "Private job" }];
-  };
-  host.find("History").click();
-  assert.match(host.textContent, /Latest delivery/);
-  assert.doesNotMatch(host.textContent, /Other event/);
-  host.find("Load earlier events").click();
-  await settle();
-  assert.deepEqual(calls.shift(), ["history", 1, job.id]);
-  assert.match(host.textContent, /First event/);
-  host.find("Load earlier runs").click();
-  await settle();
-  assert.deepEqual(calls.shift(), ["jobs", 1, rule.id]);
-  assert.equal(host.querySelectorAll(".mth-work")[0].children.filter(n => n.className === "mth-section").length, 3);
-  assert.doesNotMatch(host.textContent, /Private job|Other event/);
-  let finish;
-  runtime.report = async (_, id, offset) => {
-    calls.push([id, offset]);
-    if (!offset) return { text: "First page.", next: 11 };
-    return new Promise(resolve => { finish = resolve; });
-  };
-  host.find("Full report").click();
-  await settle();
-  assert.deepEqual(calls.shift(), [job.id, 0]);
-  assert.match(host.textContent, /First page/);
-  const control = host.find("Read more");
-  control.click();
-  assert.deepEqual(calls.shift(), [job.id, 11]);
-  update({ rules: [], jobs: [{ ...job, redacted: true }], history: [] }, true);
-  finish({ text: "Private tail" });
-  await settle();
-  control.click();
-  assert.doesNotMatch(host.textContent, /Private|First page|Daily checks|Program report/);
-  assert.deepEqual(calls, []);
-  assert.equal(action("enable"), undefined);
-  host.find("Back to list").click();
-  assert.match(host.textContent, /Relink the original/);
-  assert.doesNotMatch(JSON.stringify([...storage]), /Private|First page|Daily checks|Program report/);
-});
-
-test("T3 watches and schedules share the native panel, with no connection UI for ordinary URLs", async t => {
-  const { host, update, ctx, rule, home, api, action, calls, settle } = homeDock(t);
-  const watch = { ...rule, state: "enabled", nativeStatus: "watching", config: {
-    title: "Watch delivery", engine: "watch", trigger: "watch", pr: "https://example.invalid/p/1",
-    project: "linked", name: "Linked", threadId: "target", model: "current", instance: "other",
-  } };
-  const schedule = { ...rule, id: "schedule", state: "enabled", nativeStatus: "succeeded",
-    nativeNext: "2027-05-03T05:00:00Z", config: { title: "Weekly notes", trigger: "daily",
-      engine: "schedule", time: "17:00", weekdays: [5], model: "chosen", instance: "codex", prompt: "One line." } };
-  ctx.agent.folders = [{ name: "Linked", path: "D:/Linked" }];
-  api.projects = () => [{ id: "linked", path: "D:/Linked" }];
-  update({ rules: [watch, schedule] });
-  assert.match(home.unlinkNotice(ctx.agent, []), /Disable PR Watch before unlinking/);
-  host.find("Working").click();
-  assert.equal(host.find("Working")["aria-label"], "Working (2)");
-  host.find(watch.config.title).click();
-  assert.match(host.textContent, /https:\/\/example.invalid\/p\/1/);
-  assert.match(host.textContent, /without approval on each run/);
-  assert.equal(host.find("Connection"), undefined);
-  assert.equal(action("run"), undefined);
-  assert.equal(action("trust"), undefined);
-  host.find("Target thread").click();
-  await settle();
-  assert.deepEqual(calls.shift(), ["source", "target", "local", undefined]);
-  host.find("Back to list").click();
-  host.find(schedule.config.title).click();
-  assert.match(host.textContent, /Fri · 17:00/);
-  assert.match(host.textContent, /Codex · chosen/);
-  assert.match(host.textContent, /succeeded/);
-  assert.doesNotMatch(host.textContent, /Invalid Date|undefined/);
-  assert.ok(action("run"));
-  assert.ok(action("pause"));
-  action("pause").click();
-  await settle();
-  assert.equal(calls.shift().action, "pause");
-  update({ rules: [{ ...schedule, state: "paused" }] });
-  assert.equal(action("enable").title, "Resume");
-  update({ rules: [{ ...schedule, state: "disabled" }] });
-  assert.equal(action("enable"), undefined);
-  action("delete").click();
-  assert.deepEqual(calls, []);
-  host.find("Cancel").click();
-  assert.equal(action("confirm-delete"), undefined);
-  action("delete").click();
-  action("confirm-delete").click();
-  await settle();
-  assert.equal(calls.shift().action, "delete");
-});
-
-test("recovery, uncertainty and thread links stay in place without crossing Home permissions", async t => {
-  const { update, host, job, action, calls, settle } = homeDock(t);
-  const pending = { ...job, delivery: "agent", engine: "thread", threadId: "t", run: "R",
-    state: "inaccessible", workflowRun: null, reply: null, requestedModel: "expected", error: "Link changed" };
-  update({ jobs: [pending] });
-  host.find(job.title).click();
-  assert.equal(host.find("Open thread"), undefined);
-  assert.match(host.textContent, /Link changed/);
-  action("recover").click();
-  await settle();
-  assert.equal(calls.shift().action, "recover");
-  update({ jobs: [{ ...pending, state: "starting", uncertain: true }] });
-  assert.equal(action("retry"), undefined);
-  action("resolve").click();
-  action("confirm-resolve").click();
-  await settle();
-  assert.equal(calls.shift().action, "resolve");
-  update({ jobs: [{ ...pending, state: "failed", error: "Failure", actualModel: "actual" }] });
-  assert.match(host.textContent, /Requested modelexpectedActual modelactual/);
-  const stale = action("retry");
-  update({ jobs: [{ ...pending, state: "running", error: null, needs: "permission" }] });
-  stale.click();
-  assert.deepEqual(calls, []);
-  assert.equal(action("approve"), undefined);
-  assert.match(host.textContent, /Respond in the source thread/);
-  host.find("Open thread").click();
-  await settle();
-  assert.deepEqual(calls.shift(), ["source", "t", "local", null]);
-  action("stop").click();
-  action("confirm-stop").click();
-  await settle();
-  assert.equal(calls.shift().action, "stop");
-});
-
-test("only old or opted-in adapters offer a credential prompt and failed baseline recovery", async t => {
-  const { update, host, rule, action, calls, settle } = homeDock(t);
-  const config = { title: "Assignments", url: "https://example.invalid", repository: "repo", connection: "work",
-    trigger: "gitlab_reviewer", minutes: 5 };
-  update({ rules: [{ ...rule, config, gap: true, state: "paused", tokenVariable: "PRIVATE_READ" }] });
-  host.find(config.title).click();
-  assert.equal(action("enable").title, "Start fresh");
-  assert.ok(action("catchUp"));
-  host.find("Connection").click();
-  assert.match(host.textContent, /PRIVATE_READ/);
-  assert.equal(host.find("input"), undefined);
-  host.find("Use variable").click();
-  await settle();
-  assert.equal(calls[0].mode, "environment");
-  update({ rules: [{ ...rule, config: { ...config, trigger: "interval", adapter: "gitlab" } }] });
-  assert.ok(host.find("Connection"));
-  update({ rules: [{ ...rule, config: { ...config, trigger: "interval", engine: "workflow" } }] });
-  assert.equal(host.find("Connection"), undefined);
-});
-
-test("new reports light the Tasks pin, keep their focus and text during unrelated updates and drop changed revisions", async t => {
-  const { host, update, job, panels, settle } = homeDock(t);
-  update({ jobs: [{ ...job, state: "running", reply: null }] });
-  host.find("Working").click();
-  assert.equal(panels.taskUnread(), false);
-  update({ jobs: [job] });
-  assert.equal(panels.taskUnread(), true);
-  assert.equal(host.find("Inbox")["aria-label"], "Inbox (1) · Unread");
-  host.find("Inbox").click();
-  assert.equal(panels.taskUnread(), false);
-  const list = host.find("mta-p-content");
-  list.scrollTop = 60;
-  host.find(job.title).click();
-  host.find("Full report").click();
-  await settle();
-  assert.match(host.textContent, /full text/);
-  host.find("Original chat").focus();
-  list.scrollTop = 73;
-  update({ jobs: [structuredClone(job), { ...job, ruleId: "other", id: "other", title: "Late arrival" }] });
-  assert.match(host.textContent, /full text/);
-  assert.doesNotMatch(host.textContent, /Late arrival/);
-  assert.equal(list.scrollTop, 73);
-  assert.equal(document.activeElement, host.find("Original chat"));
-  update({ jobs: [{ ...job, reply: { ...job.reply, rev: 8, summary: "Replaced report" } }] });
-  assert.match(host.textContent, /Replaced report/);
-  assert.doesNotMatch(host.textContent, /full text/);
-  const escape = Object.assign(new Event("keydown", { cancelable: true }), { key: "Escape" });
-  host.find("mta-panel").dispatchEvent(escape);
-  assert.equal(escape.defaultPrevented, true);
-  assert.equal(list.scrollTop, 60);
-  assert.equal(document.activeElement, host.find(job.title));
-});
-
-test("older Home rows are opt-in and pagination keeps the existing cards, even when a retry arrives twice", async t => {
-  const { host, update, rule, job, runtime, calls, settle } = homeDock(t);
-  const jobs = Array.from({ length: 20 }, (_, i) => ({ ...job, id: "job-" + i }));
-  const rules = Array.from({ length: 24 }, (_, i) => ({ ...rule, id: "rule-" + i,
-    state: "disabled", config: { ...rule.config, title: "Earlier " + i } }));
-  runtime.page = async (_, section, offset) => {
-    calls.push([section, offset]);
-    return section === "rules" ? [{ ...rule, state: "finished" }] :
-      [{ ...job, ruleId: "another", title: "An earlier report", id: "past" }, jobs[0]];
-  };
-  update({ jobs, rules });
-  assert.equal(host.querySelectorAll(".mta-p-record").length, 25);
-  assert.deepEqual(calls, []);
-  host.find("Load older work").click();
-  await settle();
-  assert.deepEqual(calls, [["rules", 24], ["jobs", 20]]);
-  assert.equal(host.querySelectorAll(".mta-p-record").length, 26);
-  assert.equal(host.find("Load older work"), undefined);
-  assert.ok(host.find("An earlier report"));
-  host.find(job.title).click();
-  assert.equal(host.querySelectorAll(".mth-section").filter(n => n.parentNode.className === "mth-work").length, 21);
-});
-
-test("reader trust requires a complete source and permission summary, with no approval for foreign or stopped requests", t => {
-  const { update, host, action, rule, job } = homeDock(t);
-  update({ rules: [{ ...rule, config: { ...rule.config, reader: undefined } }] });
-  host.find(rule.config.title).click();
-  assert.equal(action("trust"), undefined);
-  assert.equal(action("enable"), undefined);
-  assert.match(host.textContent, /Source unavailable/);
-  update({ rules: [{ ...rule, config: { ...rule.config, access: "" } }] });
-  host.find("Review full source · local-records").click();
-  assert.equal(host.find("input").disabled, true);
-  assert.equal(action("trust").disabled, true);
-  update({ rules: [{ ...rule, state: "paused" }], jobs: [{
-    ...job, state: "stopping", revoked: true, reply: undefined, question: "Obsolete request",
-  }] });
-  assert.equal(action("approve"), undefined);
-  assert.equal(action("decline"), undefined);
-});
-
-test("edit in chat only inserts a reference, while explicit actions can run, test and retry a workflow", async t => {
-  const { update, host, action, rule, job, calls, settle, ctx } = homeDock(t);
-  const live = { ...rule, state: "enabled", trusted: true };
-  update({ rules: [live] });
-  host.find("Working").click();
-  host.find(rule.config.title).click();
-  host.find("Edit in chat").click();
-  await settle();
-  assert.deepEqual(calls.shift(), ["reference", "Please update Home rule rule (v2)", ctx.thread.id]);
-  action("test").click();
-  await settle();
-  assert.equal(calls.shift().action, "test");
-  action("run").click();
-  await settle();
-  assert.equal(calls.shift().action, "run");
-  update({ jobs: [{ ...job, serverJob: true, reply: null, state: "failed", resumable: true }] });
-  action("retry").click();
-  await settle();
-  assert.equal(calls.shift().action, "retry");
-});
-
-test("outstanding questions outside the latest jobs page appear once and never shift history offsets", async t => {
-  const { host, update, panels, calls, settle, rule, job } = homeDock(t);
-  const jobs = Array.from({ length: 20 }, (_, i) => ({ ...job, id: "recent-" + i }));
-  const pending = { ...job, id: "pending", state: "starting", needs: "Continue?", question: "Continue?",
-    batch: { id: "input45", text: "specific records", source: "local" }, reply: null, at: job.at - 60000 };
-  update({ rules: [{ ...rule, state: "enabled", trusted: true }], jobs, pendingJobs: [pending, pending, jobs[0]] });
-  assert.equal(panels.count(), 1);
-  assert.equal(host.find("Inbox")["aria-label"], "Inbox (1)");
-  assert.match(host.textContent, /Continue\?/);
-  assert.deepEqual(calls, []);
-  host.find(job.title).click();
-  assert.equal(host.querySelectorAll("[data-mta-branch]").filter(b => b["data-action"] === "approve").length, 1);
-  host.find("Load earlier runs").click();
-  await settle();
-  assert.deepEqual(calls.shift(), ["jobs", 20, rule.id]);
-  host.find("Back to list").click();
-  host.find("Load older work").click();
-  await settle();
-  assert.deepEqual(calls.shift(), ["jobs", 20, undefined]);
-  update({ pendingJobs: [] });
-  assert.equal(panels.count(), 0);
-});
-
-test("a notification uses the existing Tasks surface and retains the source view across chats without reusing consent", async t => {
-  const f = homeDock(t);
-  const { host, state, rule, ctx, other, visit, pin, api, home, action } = routedDock(f);
-  f.state.view = { updated: "draft", jobs: [], history: [], rules: [rule] };
-  api.openTasks = async (_, target) => state.show("tasks", null, "local:" + api.current().thread.id, target);
-  state.sync(ctx);
-  await home.open(ctx.agent, "rules", rule.id);
-  assert.equal(host.querySelectorAll(".mta-panel").length, 1);
-  host.find("Review full source · local-records").click();
-  const check = host.find("input");
-  check.checked = true;
-  check.dispatchEvent(new Event("change"));
-  const old = action("trust");
-  host.find("mta-p-content").scrollTop = 215;
-  visit(other);
-  assert.equal(host.find("mta-p-content").scrollTop, 215);
-  assert.equal(host.find("pre").textContent, rule.config.reader);
-  assert.equal(host.find("input").checked, false);
-  assert.equal(action("trust").disabled, true);
-  old.click();
-  assert.deepEqual(f.calls, []);
-  pin("memory");
-  await home.open(ctx.agent, "rules", rule.id);
-  const release = state.mount({ ...state.get(), node: host, obscuresChat: true });
-  assert.equal(host.querySelectorAll(".mta-panel").length, 1);
-  assert.ok(host.find("Task details"));
-  assert.equal(host.find("dialog"), undefined);
-  release();
-});
-
-test("identical updates preserve reviews while the bridge forwards changed permissions and drops stale consent", t => {
-  const { ctx, api, state, host, update, rule, show, action, calls } = homeDock(t);
-  api.serverConfig = () => ({ settings: { workflowsEnabled: false } });
-  update({ rules: [rule] });
-  host.find(rule.config.title).click();
-  assert.match(host.textContent, /T3 Settings/);
-  host.find("Review full source · local-records").click();
-  const check = host.find("input");
-  check.checked = true;
-  check.dispatchEvent(new Event("change"));
-  state.view = structuredClone(state.view);
-  show("tasks");
-  assert.equal(host.find("input").checked, true);
-  const old = action("trust");
-  api.homeActivity.permissions(ctx.agent);
-  state.guard = "new scope";
-  update({ rules: [{ id: rule.id, redacted: true }] }, true);
-  old.click();
-  assert.deepEqual(calls, [["permissions", ctx.agent.id]]);
-  assert.doesNotMatch(host.textContent, /Daily checks|local-records|reports/);
-});
-
-test("older failures stay out of pending and a direct notification expands the specific run", async t => {
-  const { host, job, update, home, ctx, panels } = homeDock(t);
-  const previous = { ...job, id: "earlier", state: "failed", at: job.at - 1000, reply: null, error: "Earlier failure" };
-  update({ jobs: [job, previous] });
-  assert.equal(panels.count(), 0);
-  host.find(job.title).click();
-  assert.match(host.textContent, /Program report/);
-  assert.doesNotMatch(host.textContent, /Earlier failure/);
-  await home.open(ctx.agent, "jobs", previous.id);
-  assert.match(host.textContent, /Earlier failure/);
-  assert.equal(host.querySelectorAll(".mta-panel").length, 1);
-});
-
-test("stop and archive previews identify the exact target and require explicit confirmation", async t => {
-  const { host, rule, update, action, calls, settle } = homeDock(t);
-  for (const engine of ["interrupt", "archive"]) {
-    const config = { engine, trigger: engine, title: "Manage thread", run: "run-96", threadId: "target-57" };
-    update({ rules: [{ ...rule, config }] });
-    if (engine === "interrupt") host.find(config.title).click();
-    assert.match(host.textContent, /target-57/);
-    if (engine === "interrupt") assert.match(host.textContent, /run-96/);
-    action("enable").click();
-    assert.deepEqual(calls, []);
-    action("confirm-enable").click();
-    await settle();
-    assert.equal(calls.shift().action, "enable");
-  }
 });
