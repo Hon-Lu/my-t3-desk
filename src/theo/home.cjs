@@ -597,10 +597,22 @@ function installHome(native, tools) {
     if (!ctx) panels.sync(null);
     else {
       const work=ctx.work;
-      const links=[];
-      if (viewed.watches.length) {
+      const {folders,excludedFolders,hiddenFolders}=sources(viewed);
+      const links=[], memoryRuns=[];
+      if (viewed.watches.length || viewed.watchAll) {
         const byId=new Map(shells().map(t=>[tools.homeWatchKey(t.environmentId,t.id),t]));
         const names=new Map(projects().map(p=>[p.id,p.title]));
+        // A finished local job can invalidate an enabled source. Use the
+        // existing shells only. Never subscribe to another chat's messages.
+        const roots=new Set(folders.map(f=>keyOfPath(f.path)));
+        const allowed=new Set(projects().filter(p=>p.workspaceRoot && roots.has(keyOfPath(p.workspaceRoot))).map(p=>p.id));
+        const watched=viewed.watchAll ? byId.values() :
+          viewed.watches.map(w=>byId.get(tools.homeWatchKey(w.environmentId,w.threadId)));
+        for (const t of watched) {
+          if (t?.environmentId!==env || t.archivedAt || t.deletedAt || !t.latestRun?.runId ||
+              !allowed.has(t.projectId) || t.id.startsWith("home:")) continue;
+          memoryRuns.push({instanceId:t.modelSelection?.instanceId || t.providerInstanceId,latestRun:t.latestRun});
+        }
         for (const w of viewed.watches) {
           const t=byId.get(tools.homeWatchKey(w.environmentId,w.threadId));
           if (!t || t.archivedAt) continue;
@@ -611,8 +623,7 @@ function installHome(native, tools) {
       }
       const count=work.list().filter(row=>["review","decision"].includes(row.status)).length +
         links.filter(l=>["approval","input","failed","action","limited","request"].includes(l.status)).length;
-      const {folders,excludedFolders,hiddenFolders}=sources(viewed);
-      panels.sync({environmentId:env,home:{...viewed,folders,excludedFolders,hiddenFolders},thread:active(viewed),
+      panels.sync({environmentId:env,memoryRuns,home:{...viewed,folders,excludedFolders,hiddenFolders},thread:active(viewed),
         manageSources:()=>showSettings(viewed,true).catch(warn),
         work,links,organizer:organizer(viewed),visit,isThreadAvailable:id=>!!find(id),count,taskUnread:count>0,zh:zh(),settings:showSettings,warn});
     }

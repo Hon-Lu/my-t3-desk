@@ -655,8 +655,12 @@ function createHomeMemory(native, options, currentHome) {
       thread.modelSelection?.instanceId || thread.providerInstanceId;
     const info = providerScope(instanceId);
     const folders = home.folders || [];
-    return { ...ctx, ...info, agent:{...home,folders},
-      thread:{ ...thread, instanceId, provider:info.provider } };
+    const currentThread={ ...thread, instanceId, provider:info.provider };
+    const catalog=providers();
+    const threads=[currentThread,...(ctx.memoryRuns || []).map(run=>({
+      ...run,provider:providerOf(run.instanceId,catalog),
+    }))];
+    return { ...ctx, ...info, agent:{...home,folders}, thread:currentThread, threads };
   }
   const run = (op,input,environmentId,read) => {
     if (environmentId !== env()) throw new Error("Home changed.");

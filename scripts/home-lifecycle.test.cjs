@@ -213,6 +213,7 @@ test("verified launches add a project only to their Home, with sticky exclusions
   function launch(id,projectId,senderThreadId) {
     s.data.messages[id]=[{role:"user",...source,senderThreadId}];
     s.data.threads=[...s.data.threads,{id,projectId,environmentId:"local",source,
+      modelSelection:{instanceId:"codex"},latestRun:{runId:"run-"+id,status:"running"},
       worktreePath:"D:/branches/"+id,createdAt:new Date().toISOString()}];
   }
   launch("one","app",home.threadId);
@@ -220,6 +221,7 @@ test("verified launches add a project only to their Home, with sticky exclusions
   win.paint(); await s.settle(win);
   assert.deepEqual(names(),["app"]);
   assert.equal(win.state.panel.home.folders[0].path,"D:/repos/app");
+  assert.deepEqual(Array.from(win.state.panel.memoryRuns,r=>r.latestRun.runId),["run-one"]);
   const {memorySources,setMemorySource,selected}=win.state.settings;
   const [app]=memorySources(selected);
   assert.equal(app.kind,"launched");
@@ -232,6 +234,7 @@ test("verified launches add a project only to their Home, with sticky exclusions
   s.data.projects=[...s.data.projects,repo("arriving")];
   win.paint(); await s.settle(win);
   assert.deepEqual(names(),["arriving"]);
+  assert.deepEqual(Array.from(win.state.panel.memoryRuns,r=>r.latestRun.runId),["run-late"]);
   assert.deepEqual(s.read().homes[0].memoryProjects.map(p=>p.projectId),["app","arriving"]);
   const next=s.windowView();
   next.ui.target=win.ui.target;
