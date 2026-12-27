@@ -2,7 +2,6 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const vm = require("node:vm");
 const { composerLimit, createComposerUsage } = require("../src/composer-usage.cjs");
-const { patchChatView } = require("./agents.cjs");
 const { patchComposerUsage } = require("./composer-usage.cjs");
 
 const five = { kind: "session", id: "primary", windowDurationMins: 300 };
@@ -94,16 +93,13 @@ test("one ChatView renders native skill suggestions, selection, model limits and
     'return {environmentId:env,gitCwd:cwd,instanceId:p.id,rows:a}}',
     'function mentions(s,cwd,env){let m=store.skillMentionsAtom(env).value,r=s?skills(s,cwd,m):empty;return r}',
   ].join("");
-  const js = patchChatView(bundle + catalogs, "main-fixture.js");
-  const [header, ...body] = js.split("\n");
-  assert.equal(header, 'import{myT3Agents as myT3SkillOwner}from"./main-fixture.js";');
-  const calls = [];
+  const js = patchComposerUsage(bundle + catalogs);
+  assert.ok(js.includes(catalogs), "native skill lookup stays intact");
   const snapshot = { driver: "codex" }, cwd = "C:/Home", env = "local";
   const ctx = { usedTokens: 6664, usedPercentage: 83.3, maxTokens: 8000 };
   let scope;
   const jsx = (type, props) => ({ type, props });
-  const { menu, mentions, chat, controls } = vm.runInNewContext(body.join("\n") + "\n({menu,mentions,chat,controls})", {
-    myT3SkillOwner: { catalog(...args) { calls.push(args); return "project skills"; } },
+  const { menu, mentions, chat, controls } = vm.runInNewContext(js + "\n({menu,mentions,chat,controls})", {
     store: { skillMentionsAtom: () => ({ value: [] }) }, skills: () => "native",
     R: { createContext: () => ({}), useContext: () => scope, useId: () => "test", useRef: () => ({}),
       createElement: (type, props, ...children) => ({ type, props, children }) },
@@ -112,9 +108,8 @@ test("one ChatView renders native skill suggestions, selection, model limits and
     config: null, empty: [], ctx, tasks: [], thread: "one", env, cwd, children: [], data: null,
     disabled: false, picker: "picker", make: () => null, key: "key",
   });
-  assert.equal(menu({ snapshot }, cwd, env).rows, "project skills");
-  assert.equal(mentions(snapshot, cwd, env), "project skills");
-  assert.deepEqual(calls, Array(2).fill(["native", snapshot, cwd, env]));
+  assert.equal(menu({ snapshot }, cwd, env).rows, "native");
+  assert.equal(mentions(snapshot, cwd, env), "native");
 
   scope = chat().props.children.props.value;
   const [indicator, picker] = controls({ selectedInstanceId: "codex", selectedModel: "model" }).props.children;
@@ -129,8 +124,6 @@ test("one ChatView renders native skill suggestions, selection, model limits and
     assert.equal(popup.children[1].props.usage, ctx);
     assert.equal(popup.children[2].props.model, "model");
   }
-  assert.throws(() => patchChatView(bundle, "main.js"), /skill catalog/);
-  assert.throws(() => patchChatView(bundle + catalogs.replace("skillMentionsAtom", "missing"), "main.js"), /skill mentions/);
 });
 
 test("wire native readings, popup sections and the per-thread scope without fixed bundle aliases", () => {
