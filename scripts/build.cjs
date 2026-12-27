@@ -5,6 +5,10 @@ const { execFileSync } = require("node:child_process");
 
 const { closeScript } = require("./close-confirmation.cjs");
 const { patchComposerUsage } = require("./composer-usage.cjs");
+const theo = require("./theo.cjs");
+const panel = require("./panel.cjs");
+const skills = require("./skills.cjs");
+const { patchSidebar, patchDefaultProject, patchThreadAction } = require("./theo-sidebar.cjs");
 const { preparePreview } = require("./render-theme.cjs");
 
 const root = path.resolve(__dirname, "..");
@@ -54,10 +58,18 @@ function asset(prefix, patch) {
   const name = path.join("assets", files[0]);
   return { name, js: patch(fs.readFileSync(path.join(source, name), "utf8")) };
 }
+const helpers=skills.prepareSkills();
+const main=assets.find(name=>/^main-[\w-]+\.js$/.test(name));
 const modules = [
   preparePreview(source, css),
-  asset("ChatView", patchComposerUsage),
-  asset("ownerWindow", js => js),
+  asset("ChatView", js=>patchComposerUsage(skills.patchChat(js,main))),
+  asset("PierreEntryIcon",js=>panel.patchStore(skills.patchStore(js))),
+  asset("RightPanelTabs",panel.patchTabs),
+  asset("main", js => skills.patchMain(panel.patchMain(patchSidebar(theo.patchHome(theo.bindHome(js)))),helpers.manifest)),
+  asset("_chat.settings", theo.settingsIcon),
+  asset("ownerWindow", patchThreadAction),
+  asset("sourceControlAppAccessToast", patchDefaultProject),
+  asset("ReadOnlyThreadTimeline", js=>skills.patchMessage(theo.timeline(js))),
 ];
 // A second writer would silently replace the first, even if both patches passed.
 const patches = new Map();
@@ -79,7 +91,7 @@ for (const name of fs.readdirSync(source, { recursive: true })) {
 }
 
 const version = (contents) => createHash("sha256").update(contents).digest("hex").slice(0, 16);
-const stylesheet = css + "\n" + tabs;
+const stylesheet = css + "\n" + tabs + "\n" + theo.styles();
 fs.writeFileSync(path.join(output, "codex.css"), stylesheet);
 // Desktop reloads on index.html changes, so publish it last.
 const newline = html.includes("\r\n") ? "\r\n" : "\n";
@@ -93,8 +105,17 @@ for (const [name, js] of patches) {
 }
 const map = '<script type="importmap">' + JSON.stringify({ imports }) + "</script>";
 const build = randomUUID();
-const guard = '<script data-desk-build="' + build + '">' + close + '</script>';
+const guard = '<meta name="my-t3-migration" content="1">' + newline + '  <script data-desk-build="' + build + '">' + close + '</script>';
 const page = html.replace("<head>", "<head>" + newline + "    " + map)
   .replace("</head>", () => "  " + link + newline + "    " + guard + newline + "  </head>");
+helpers.install();
+if (helpers.manifest) {
+  for (const name of ["task-model.cjs","work-runner.cjs","classify-helper.cjs","home-store.cjs"]) {
+    const file=path.join(helpers.manifest.dir,name);
+    const temp=file+"."+process.pid+".tmp";
+    fs.copyFileSync(path.join(__dirname,"../src",name==="home-store.cjs"?"tools":"theo",name),temp);
+    fs.renameSync(temp,file);
+  }
+}
 fs.writeFileSync(path.join(output, "index.html"), page);
 console.log("Custom frontend:", output);

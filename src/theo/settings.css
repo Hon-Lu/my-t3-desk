@@ -1,0 +1,175 @@
+/* Match T3's readable settings page and its grouped, container-sized rows. */
+.mth-settings {
+  container: mth-settings / inline-size;
+  width: 100%;
+  max-width: 56rem;
+  margin-inline: auto;
+  padding: 1.5rem 1.5rem 3rem;
+  color: var(--foreground);
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+}
+
+.mth-settings-title {
+  margin: 0 0 0.625rem;
+  padding-inline: 1rem;
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.75rem;
+}
+
+.mth-settings-group {
+  border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  border-radius: var(--radius-xl, 0.75rem);
+  background: color-mix(in srgb, var(--card) 40%, transparent);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 5%);
+}
+
+.mth-settings-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2rem;
+  padding: 0.75rem 1rem;
+  overflow-wrap: anywhere;
+}
+
+.mth-settings-row + .mth-settings-row {
+  border-top: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
+}
+
+.mth-settings-label {
+  margin: 0;
+  font-size: inherit;
+  font-weight: 500;
+  line-height: 1.25rem;
+}
+
+.mth-settings-description, .mth-settings-error {
+  max-width: 42rem;
+  margin: 0.25rem 0 0;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+
+.mth-settings-description, .mth-settings-value { color: var(--muted-foreground); }
+.mth-settings-error, .mth-settings-danger { color: var(--error-foreground, var(--destructive)); }
+
+.mth-settings-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+  max-width: min(25rem, 57cqi);
+  gap: 0.375rem;
+}
+
+.mth-settings-button, .mth-settings-picker {
+  min-width: 0;
+  max-width: 100%;
+  height: 1.75rem;
+  padding-inline: calc(0.625rem - 1px);
+  border-radius: var(--control-radius, 0.5rem);
+  border: 1px solid var(--input);
+  background-color: var(--popover);
+  font-size: inherit;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 5%);
+}
+
+.mth-settings-picker {
+  max-width: min(100%, 15rem);
+  color: var(--foreground);
+  font-weight: 400;
+  text-overflow: ellipsis;
+}
+
+.dark .mth-settings :is(.mth-settings-button:not(.mth-settings-primary), .mth-settings-picker) {
+  background-color: color-mix(in srgb, var(--input) 32%, transparent);
+}
+
+.mth-settings :is(.mth-settings-button:not(.mth-settings-primary), .mth-settings-picker):enabled:hover {
+  background-color: color-mix(in srgb, var(--input) 64%, transparent);
+}
+
+.mth-settings-primary {
+  color: var(--primary-foreground);
+  border-color: var(--primary);
+  background-color: var(--primary);
+}
+.mth-settings-primary:enabled:hover { opacity: 0.9; }
+.mth-settings-danger:enabled:hover { border-color: color-mix(in srgb, var(--error) 55%, transparent); }
+.mth-settings :is(button, select):focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.mth-settings :disabled { opacity: 0.55; cursor: not-allowed; }
+.mth-settings-button[aria-busy] { opacity: 0.85; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .mth-settings-button:enabled:active { scale: 0.97; }
+  .mth-settings-button { transition: scale 120ms; }
+}
+
+@container mth-settings (width < 34rem) {
+  .mth-settings-row { grid-template-columns: minmax(0, 1fr); gap: 0.75rem; }
+  .mth-settings-control { max-width: 100%; justify-content: flex-start; }
+}
+
+@media (width < 40rem) {
+  .mth-settings { padding-inline: 1.25rem; }
+  .mth-settings-title, .mth-settings-row { padding-inline: 0.75rem; }
+  .mth-settings-button, .mth-settings-picker { height: 2rem; }
+}
+
+.mth-settings-heading, .mth-settings-actions, .mth-merge { display:flex; align-items:center; gap:.55rem; flex-wrap:wrap; }
+.mth-settings-heading { margin-bottom:.65rem; }
+.mth-settings-heading .mth-settings-title { flex:1; margin:0; }
+.mth-settings-actions { justify-content:flex-end; padding:1rem; }
+.mth-settings-input { width:12rem; min-width:0; max-width:100%; padding:.35rem .55rem; border:1px solid var(--input); border-radius:.45rem; background:var(--background); }
+.mth-settings-input:focus { outline:1px solid var(--ring); }
+.mth-settings-row.mth-settings-wide { grid-template-columns:1fr; gap:.75rem; }
+.mth-settings-wide .mth-settings-control { max-width:none; flex-wrap:nowrap; }
+.mth-settings-wide input { flex:1; }
+.mth-settings-copy { overflow-wrap:anywhere; min-width:0; }
+.mth-settings-row .mth-settings-control { gap:.5rem; }
+.mth-settings > .mth-settings-error { margin:.6rem 1rem; }
+.mth-merge { font-size:.8rem; cursor:pointer; }
+.mth-skill-area { border-block:1px solid var(--border); }
+
+.mth-memory-sources { padding:.75rem 1rem; border-top:1px solid var(--border); }
+.mth-memory-sources summary { cursor:pointer; }
+.mth-memory-sources summary:focus-visible { outline:2px solid var(--ring); outline-offset:2px; }
+.mth-memory-sources :is([hidden],.mth-settings-error:empty) { display:none; }
+.mth-source-count, .mth-source-kind, .mth-source-path { color:var(--muted-foreground); font-size:.75rem; font-weight:400; }
+.mth-source-count { margin-inline-start:.5rem; }
+.mth-memory-sources input[type=search] { box-sizing:border-box; margin-top:.75rem; width:100%; }
+.mth-source-list {
+  max-height:15rem;
+  overflow:auto;
+  overscroll-behavior:contain;
+  scrollbar-width:thin;
+  scrollbar-color:color-mix(in srgb,var(--foreground) 20%,transparent) transparent;
+  margin-top:.5rem;
+  border:1px solid var(--border);
+  border-radius:var(--control-radius,.5rem);
+}
+.mth-source-row {
+  display:grid;
+  grid-template-columns:minmax(0,1fr) auto auto;
+  grid-template-areas:"title kind check" "path kind check";
+  column-gap:.75rem;
+  padding:.5rem .75rem;
+  align-items:center;
+  cursor:pointer;
+}
+.mth-source-row:is(:hover,:focus-within) { background:color-mix(in srgb,var(--foreground) 5%,transparent); }
+.mth-source-title { grid-area:title; }
+.mth-source-kind { grid-area:kind; }
+.mth-source-path { grid-area:path; line-height:1rem; }
+.mth-source-title, .mth-source-path { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.mth-source-check { grid-area:check; margin:0; width:1rem; height:1rem; accent-color:var(--primary); cursor:pointer; }
+@container mth-settings (width < 24rem) {
+  .mth-source-row { grid-template-areas:"title kind check" "path path check"; column-gap:.5rem; }
+}

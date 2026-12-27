@@ -1,0 +1,93 @@
+.mth-host { width: 100%; min-width: 0; min-height: 0; overflow-y: auto; }
+.mth-entries {
+  position:relative; flex:none; min-width:0; margin:0 .625rem .375rem; max-height:min(14.25rem,30vh);
+  overflow-y:auto; overflow-x:hidden; scrollbar-width:thin; -webkit-app-region:no-drag;
+}
+.mth-entry { display:flex; align-items:center; border-radius:.4375rem; color:var(--sidebar-foreground); }
+.mth-entry + .mth-entry { margin-top:.125rem; }
+.mth-entry:hover { background:var(--sidebar-row-hover,var(--sidebar-accent)); }
+.mth-entry:has([aria-current=page]) { background:var(--sidebar-row-selected,var(--sidebar-accent)); }
+.mth-entry button { display:flex; align-items:center; cursor:pointer; border-radius:inherit; }
+.mth-entry svg { width:1rem; height:1rem; flex:none; fill:none; stroke:currentColor; stroke-linecap:round; stroke-linejoin:round; stroke-width:1.65; }
+.mth-entry button:focus-visible { outline:2px solid var(--ring); outline-offset:-2px; }
+.mth-open { flex:1; min-width:0; gap:.5rem; padding:0 .45rem; height:2.1875rem; text-align:left; font-size:.875rem; font-weight:550; }
+.mth-open span { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.mth-gear { flex:none; justify-content:center; width:1.75rem; height:1.75rem; margin-inline-end:.25rem; color:var(--muted-foreground); opacity:0; }
+.mth-entry:is(:hover,:focus-within) .mth-gear { opacity:1; }
+.mth-gear:hover { background:var(--sidebar-row-active,var(--sidebar-accent)); color:var(--sidebar-foreground); }
+.mth-entry[data-status=busy] i, .mth-entry[data-status=input] i { flex:none; width:.45rem; height:.45rem; border-radius:50%; background:var(--info,#659fff); }
+.mth-entry[data-status=input] i { background:var(--warning,#ec9556); }
+.mth-entry[data-status=idle] i { display:none; }
+@media (hover:none) { .mth-gear { opacity:1; } }
+@media (prefers-reduced-motion:no-preference) { .mth-gear { transition:opacity 130ms ease-out; } }
+
+/* Native Windows menus can composite transparent options over white.
+   Keep the button translucent, but give every Home menu its own surface. */
+.mth-settings-picker option {
+  color: var(--popover-foreground, var(--foreground));
+  background-color: var(--popover);
+}
+
+@supports (appearance: base-select) {
+  .mth-settings-picker,
+  .mth-settings-picker::picker(select) {
+    appearance: base-select;
+  }
+
+  .mth-settings-picker::picker(select) {
+    color: var(--popover-foreground, var(--foreground));
+    background-color: var(--popover);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg, .625rem);
+    padding: .25rem;
+    margin-block: .25rem;
+    max-block-size: min(21rem, 45dvh);
+    max-inline-size: min(30rem, 95vw);
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, currentColor 32%, transparent) transparent;
+    box-shadow: 0 6px 20px rgb(0 0 0 / 18%);
+  }
+
+  .mth-settings-picker {
+    align-items: center;
+  }
+
+  .mth-settings-picker > button {
+    display: contents;
+  }
+
+  .mth-settings-picker selectedcontent {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mth-settings-picker::picker(select) {
+    position-area: block-end span-inline-start;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+
+  .mth-settings-picker::picker-icon {
+    content: "";
+    flex: none;
+    width: .45rem;
+    height: .45rem;
+    margin-inline: .25rem .1rem;
+    border: solid currentColor;
+    border-width: 0 1.5px 1.5px 0;
+    transform: translateY(-1px) rotate(45deg);
+  }
+
+  .mth-settings-picker option {
+    padding: .35rem .55rem;
+    border-radius: var(--control-radius, .375rem);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+  }
+
+  .mth-settings-picker option:is(:hover, :focus-visible) {
+    background-color: color-mix(in srgb, currentColor 10%, var(--popover));
+  }
+}
