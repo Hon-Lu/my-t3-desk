@@ -1,30 +1,76 @@
 "use strict";
 
-const sections=[
-  ["Needs you","需要你"], ["In progress","进行中"], ["Later","稍后"], ["Completed","已完成"],
-];
+// Idle and Later wait for the user to come back, running work does not.
+const NEEDS=0, IDLE=1, LATER=2, WORKING=3, COMPLETED=4;
+// Saved cards from an older Desk also use discussion and review. Neither
+// waits for the user. Only the live chats tell whether anything is running.
 const states={
-  decision:[0,"Needs input","等你决定"],review:[0,"For review","待验收"],
-  approval:[0,"Needs approval","等待审批"],input:[0,"Question","等你回答"],
-  action:[0,"Needs attention","需要处理"],failed:[0,"Failed","运行失败"],limited:[0,"Limit reached","额度不足"],
-  request:[0,"Guest message","访客消息"],working:[1,"Running","执行中"],discussion:[1,"Discussing","讨论中"],
-  paused:[2,"Paused","已暂缓"],done:[3,"Accepted","已验收"],ready:[3,"Finished","已结束"],
+  decision:[NEEDS,"Needs your answer","等你回答"],
+  approval:[NEEDS,"Needs approval","等待审批"],input:[NEEDS,"Question","等你回答"],
+  action:[NEEDS,"Needs attention","需要处理"],failed:[NEEDS,"Failed","运行失败"],limited:[NEEDS,"Limit reached","额度不足"],
+  request:[NEEDS,"Guest message","访客消息"],working:[WORKING,"Working","执行中"],
+  discussion:[IDLE,"Idle","闲置"],review:[IDLE,"Idle","闲置"],ready:[IDLE,"Idle","闲置"],stopped:[IDLE,"Stopped","已停止"],
+  paused:[LATER,"Later","稍后"],done:[COMPLETED,"Completed","已完成"],
 };
+const refKey=ref=>JSON.stringify([ref.environmentId,ref.threadId]);
+const attention=status=>states[status]?.[0]===NEEDS;
 
-function ordered(cards, links, query="") {
+// One row per card, plus watched chats no card accounts for. Later and
+// Completed are the user's decision and stay put, so a chat below such a card
+// gets its own row again once it needs the user or moves on.
+function board(cards,links,{threads=()=>[],info=()=>undefined}={}) {
+  const live=new Map(links.map(item=>[refKey(item),item]));
+  const hidden=new Set(), extra=new Map();
+  const rows=cards.filter(c=>states[c.status]).map(c=>{
+    const manual=c.status==="paused" || c.status==="done";
+    // Home's own activity does not tell which card it is working on.
+    const chats=threads(c).filter(ref=>!ref.threadId.startsWith("home:"))
+      .map(ref=>({...ref,...(live.get(refKey(ref)) || info(ref))}));
+    for(const chat of chats) {
+      const key=refKey(chat);
+      if(!manual || (!attention(chat.status) && (c.status==="paused" || (chat.status!=="working" && !(chat.at>c.at)))))hidden.add(key);
+      else if(attention(chat.status) && !live.has(key))extra.set(key,chat);
+    }
+    const alert=manual ? undefined : chats.find(chat=>attention(chat.status));
+    const running=manual ? undefined : chats.find(chat=>chat.status==="working");
+    const state=manual || c.status==="decision" ? c.status : alert ? alert.status : running ? "working" : "discussion";
+    return {...c,state,alert,running};
+  });
+  // An open card takes precedence over a paused or completed one.
+  const chats=[...links,...[...extra].filter(([key])=>!hidden.has(key)).map(([,chat])=>chat)]
+    .filter(item=>states[item.status] && !hidden.has(refKey(item)))
+    .map(item=>({...item,link:true,id:refKey(item),state:item.status}));
+  return [...rows,...chats];
+}
+const byState=(a,b)=>states[a.state][0]-states[b.state][0] || b.at-a.at;
+
+function ordered(cards, links, query="", options) {
   const q=query.trim().toLowerCase();
-  const children=links.map(item=>({...item,link:true,id:JSON.stringify([item.environmentId,item.threadId])}));
-  return [...cards,...children].filter(c=>states[c.status] &&
-    (!q || [c.title,c.number && "#"+c.number,c.summary,c.project,c.pending,c.origin]
-      .some(text=>text && text.toLowerCase().includes(q))))
-    .sort((a,b)=>states[a.status][0]-states[b.status][0] || b.at-a.at);
+  return board(cards,links,options).filter(c=>
+    !q || [c.title,c.number && "#"+c.number,c.summary,c.project,c.pending,c.origin]
+      .some(text=>text && text.toLowerCase().includes(q))).sort(byState);
+}
+
+// Merging a chat into a card must never lower the count: a question on the
+// card and an approval in its chat are two things for the user.
+function needsCount(cards,links,options) {
+  const rows=board(cards,links,options), waiting=new Set();
+  for(const item of links)if(attention(item.status))waiting.add(refKey(item));
+  for(const row of rows) {
+    if(row.link) { if(attention(row.state))waiting.add(row.id); }
+    else {
+      if(row.status==="decision")waiting.add(row.id);
+      if(row.alert)waiting.add(refKey(row.alert));
+    }
+  }
+  return waiting.size;
 }
 
 function renderTasks(node,initial,reading) {
-  const fresh=()=>({closed:[false,false,false,true],scroll:0,query:""});
+  const fresh=()=>({closed:true,scroll:0,query:""});
   const owner=c=>JSON.stringify([c.environmentId,c.home.id,c.home.path,c.thread?.id]);
   let identity=owner(initial), state=reading.tasks??=fresh();
-  let ctx=initial, version, cards, disposed=false, archive, busy, toolbar;
+  let ctx=initial, version, cards, disposed=false, archive, busy, toolbar, chat;
   const archiveSize=30;
   const t=(en,cn)=>ctx.zh?cn:en;
   const icon={
@@ -33,7 +79,7 @@ function renderTasks(node,initial,reading) {
     link:"M5 19 19 5M6 5h13v13",close:"M5 5l14 14M5 19 19 5",
     yes:"M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M7 12l3 3 7-7",
     ask:"M3 4h18v13H9l-6 4z M7 8h10M7 12h6",pause:"M8 5v14M16 5v14",
-    live:"M12 2a10 10 0 1 0 10 10M12 7v5l3 2",review:"M4 4h16v16H4zM8 12l3 3 5-6",
+    live:"M7 4.5v15l12-7.5z",idle:"M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M8 12h8",
     settings:"M3 6h18M3 12h18M3 18h18M8 4v4M15 10v4M10 16v4",
   };
   const el=(tag,name,text)=>{
@@ -70,13 +116,23 @@ function renderTasks(node,initial,reading) {
     const n=Math.max(0,Math.floor((Date.now()-at)/60000));
     return n<1?t("now","刚刚"):n<60?n+t("m"," 分"):n<1440?Math.floor(n/60)+t("h"," 小时"):Math.floor(n/1440)+t("d"," 天");
   }
-  function badge(c) {
-    const group=states[c.status][0];
+  function badge(status) {
+    const group=states[status][0];
     const i=el("span","state");
     i.dataset.group=group;
-    i.append(svg(c.status==="review"?"review":["ask","live","pause","yes"][group]));
-    i.title=t(...states[c.status].slice(1));
+    i.append(svg(["ask","idle","pause","live","yes"][group]));
+    i.title=t(...states[status].slice(1));
     return i;
+  }
+  const options=()=>({threads:c=>ctx.threadsOf?.(c) ?? c.threads ?? [],info:ref=>ctx.threadInfo?.(ref)});
+  const stateText=status=>t(...states[status].slice(1));
+  // Needs you says what to do. The other rows show the outcome so far.
+  function hint(c) {
+    const flat=text=>text?.replace(/\s+/g," ").trim();
+    if(c.link)return stateText(c.state)+(c.project?" · "+c.project:"");
+    const alert=c.alert && c.alert.title+" · "+stateText(c.alert.status);
+    if(states[c.state][0]===NEEDS)return [alert,flat(c.pending)].filter(Boolean).join(" · ") || stateText(c.state);
+    return flat(c.summary) || (c.running ? c.running.title+" · "+stateText("working") : stateText(c.state));
   }
   const refText=c=>t("[Task #","[任务 #")+c.number+"] "+c.title;
   function drag(b,c) {
@@ -92,7 +148,7 @@ function renderTasks(node,initial,reading) {
   function enter(id) {
     const page=archive || state;
     if(!page.detail) page.scroll=area.scrollTop;
-    if(id && state.adding) {state.query="";state.search=false;state.closed[1]=false;}
+    if(id && state.adding) {state.query="";state.search=false;}
     page.detail=id;
     state.confirm=false;state.adding=false;
     draw();
@@ -102,52 +158,106 @@ function renderTasks(node,initial,reading) {
     else enter(null);
   }
   function heading(text) { const title=el("strong","title",text);top.append(title); }
-  function groupRows(rows,idx,showClear) {
-    const sub=rows.filter(c=>states[c.status][0]===idx);
-    if(!sub.length) {
-      if(idx===0 && showClear) {
-        const hint=el("div","clear");
-        hint.append(svg("yes"),t("Nothing needs your attention","目前没有需要你处理的工作"));
-        area.append(hint);
-      }
-      return;
+  // What waits for the user comes first without a heading. Later and Working
+  // are labelled, and only completed work folds away.
+  function taskRows(rows,showClear) {
+    const open=rows.filter(c=>states[c.state][0]!==COMPLETED), closed=rows.slice(open.length);
+    if(!open.length && showClear) {
+      const empty=el("div","clear");
+      empty.append(svg("yes"),t("No open tasks","目前没有进行中的工作"));
+      area.append(empty);
     }
-    const title=t(...sections[idx]);
-
+    appendRows(open.filter(c=>states[c.state][0]<=IDLE));
+    for(const [group,title] of [[LATER,t("Later","稍后")],[WORKING,t("Working","执行中")]]) {
+      const sub=open.filter(c=>states[c.state][0]===group);
+      if(!sub.length)continue;
+      const head=el("h3","zone",title);
+      head.append(el("small","total",sub.length));
+      area.append(head);
+      appendRows(sub);
+    }
+    if(!closed.length)return;
+    const title=t("Completed","已完成");
     const toggle=button(title,()=>{
       const scroll=area.scrollTop;
-      state.closed[idx]=!state.closed[idx];
+      state.closed=!state.closed;
       draw(scroll);
-    },"group",state.closed[idx]?"right":"down");
-    toggle.setAttribute("aria-expanded",String(!state.closed[idx]));
-    toggle.append(title,el("small","total",sub.length));
+    },"group",state.closed?"right":"down");
+    toggle.setAttribute("aria-expanded",String(!state.closed));
+    toggle.append(title,el("small","total",closed.length));
     area.append(toggle);
-    if(state.closed[idx]) return;
-    appendRows(sub);
+    if(!state.closed)appendRows(closed);
   }
   function appendRows(rows) {
     for(const c of rows) {
-      const desc=t(...states[c.status].slice(1));
-      const b=button(c.title+" · "+desc,()=>c.link ? go(c.threadId,c.environmentId) : enter(c.id),"row");
+      const b=button(c.title+" · "+stateText(c.state),()=>enter(c.id),"row");
       const copy=el("span","copy");
-      copy.append(el("span","label",c.title));
-      if(states[c.status][0]===0)copy.append(el("span","hint",c.pending || desc));
-      b.replaceChildren(badge(c),c.link?svg("link"):el("small","num","#"+c.number),copy,el("small","age",age(c.at)));
+      copy.append(el("span","label",c.title),el("span","hint",hint(c)));
+      b.replaceChildren(badge(c.state),c.link?el("small","new",t("New","新")):el("small","num","#"+c.number),copy,el("small","age",age(c.at)));
+      b.dataset.group=states[c.state][0];
       if(!c.link)drag(b,c);
       area.append(b);
     }
   }
   // Imported flags describe the original chat at import time. The live shell
   // takes precedence, especially once a resumed task moves to this Home.
+  const sourceRef=c=>c.link?c:c.source || {environmentId:ctx.environmentId,threadId:c.threadId};
   function sourceStatus(c) {
-    if(!c.threadId)return "missing";
-    if(c.threadId===ctx.thread.id)return "current";
-    const available=ctx.isThreadAvailable?.(c.threadId) ?? !(c.legacy?.archived || c.legacy?.missing);
+    const {threadId,environmentId}=sourceRef(c);
+    if(!threadId)return "missing";
+    if(threadId===ctx.thread.id && environmentId===ctx.environmentId)return "current";
+    const legacy=c.source && c.source.threadId!==c.threadId ? undefined : c.legacy;
+    const available=ctx.isThreadAvailable?.(threadId,environmentId) ?? !(legacy?.archived || legacy?.missing);
     return available?"open":c.legacy?.archived?"archived":"missing";
+  }
+  // Read a chat only while its page is open. A newer state of the same chat
+  // reads it once more, and leaving the page drops a late answer.
+  function readChat(c) {
+    const key=JSON.stringify([c.id,c.status,c.at]);
+    if(chat?.key===key)return chat;
+    const page=chat={key,id:c.id,loading:true,value:chat?.id===c.id?chat.value:undefined};
+    Promise.resolve().then(()=>ctx.readThread?.(sourceRef(c))).catch(()=>null).then(value=>{
+      if(disposed || chat!==page)return;
+      page.loading=false;page.value=value;
+      draw(area.scrollTop);
+    });
+    return page;
+  }
+  function section(title) { area.append(el("h3","sub",title)); }
+  function chatBody(c) {
+    const {loading,value}=readChat(c);
+    if(!value)return area.append(el("div","empty",loading ? t("Loading chat…","正在读取对话…") :
+      t("Can’t read this chat. Open it from Source.","无法读取此对话，请从来源对话打开。")));
+    section(t("Latest request","最近的需求"));
+    area.append(value.user ? el("blockquote","quote",value.user) : el("div","empty",t("No message from you yet","还没有你发出的消息")));
+    section(t("Latest reply","最近的回复"));
+    area.append(value.summary ? el("div","note",value.summary) : el("div","empty",t("No reply yet","还没有回复")));
+  }
+  // The chats doing the work, each with its live state.
+  function execution(c) {
+    const {threads,info}=options();
+    let refs=threads(c);
+    if(!refs.length && c.threadId?.startsWith("home:"))refs=[{environmentId:ctx.environmentId,threadId:c.threadId}];
+    if(!refs.length)return;
+    section(t("Working chats","执行对话"));
+    for(const ref of refs) {
+      const line=el("div","chat"), live=info(ref);
+      if(ref.threadId===ctx.thread.id && ref.environmentId===ctx.environmentId) {
+        line.append(el("span","here",ctx.home.name+t(" · This chat"," · 当前对话")));
+      } else {
+        const title=live?.title || ref.title || t("Untitled","未命名");
+        const open=()=>ctx.isThreadAvailable?.(ref.threadId,ref.environmentId) ?? true;
+        if(live?.status)line.append(badge(live.status));
+        if(open())line.append(button(title+" ↗",()=>open()?go(ref.threadId,ref.environmentId):draw(area.scrollTop),"plain"));
+        else line.append(el("span","here",title));
+        line.append(el("small","meta",live?.status ? stateText(live.status) : t("Chat unavailable","对话不可用")));
+      }
+      area.append(line);
+    }
   }
   let shownSource, shownStatus;
   function detail(c,rows) {
-    const items=rows.filter(row=>!row.link), at=items.indexOf(c);
+    const items=rows, at=items.indexOf(c);
     const prev=button(t("Previous","上一项"),()=>enter(items[at-1].id),"btn","up");
     const next=button(t("Next","下一项"),()=>enter(items[at+1].id),"btn","down");
     prev.disabled=at<1;
@@ -156,12 +266,15 @@ function renderTasks(node,initial,reading) {
     heading(archive?t("Archive","归档"):t("Tasks","工作"));
     top.append(el("span","meta",(at+1)+" / "+items.length),prev,next);
     const line=el("div","line"), title=el("h2","name",c.title);
-    drag(title,c);
-    const atButton=button(t("Reference in Home","引用到 Home 草稿"),()=>ctx.reference(refText(c)));
-    atButton.textContent="@";
-    line.append(title,atButton);
+    line.append(title);
+    if(!c.link) {
+      drag(title,c);
+      const atButton=button(t("Reference in Home","引用到 Home 草稿"),()=>ctx.reference(refText(c)));
+      atButton.textContent="@";
+      line.append(atButton);
+    }
     const desc=el("div","meta");
-    desc.append(badge(c),t(...states[c.status].slice(1))+" · #"+c.number+" · "+age(c.at));
+    desc.append(badge(c.state),stateText(c.state)+" · "+(c.link?t("New","新"):"#"+c.number)+" · "+age(c.at));
     const source=el("div","meta",t("Source","来源对话"));
     shownSource=c;
     shownStatus=sourceStatus(c);
@@ -169,9 +282,9 @@ function renderTasks(node,initial,reading) {
     else if(shownStatus==="archived") source.append(t("Archived chat","已归档对话"));
     else if(shownStatus==="missing") source.append(t("Chat unavailable","对话不可用"));
     else source.append(button(t("Open original chat ↗","打开来源对话 ↗"),()=>
-      sourceStatus(c)==="open"?go(c.threadId):draw(area.scrollTop),"plain"));
+      sourceStatus(c)==="open"?go(sourceRef(c).threadId,sourceRef(c).environmentId):draw(area.scrollTop),"plain"));
     area.append(line,desc,source);
-    function section(title) { area.append(el("h3","sub",title)); }
+    if(c.link)return chatBody(c);
     if(c.legacy && c.summary) {
       section(t("Summary","摘要"));
       area.append(el("div","note",c.summary));
@@ -180,22 +293,18 @@ function renderTasks(node,initial,reading) {
       section(t("Pending","待确认"));
       area.append(el("div","pending",c.pending));
     }
+    execution(c);
     const history=c.history || [];
     if(history.length) {
       section(t("Conversation excerpts","对话摘录"));
       for (const e of history) {
         const article=el("article","note");
         article.append(el("small","meta",age(e.at)));
+        if(e.report)article.append(el("small","meta",t("Report · ","回报 · ")+e.report));
         if(e.user)article.append(el("blockquote","quote",e.user));
         if(e.summary)article.append(el("p","answer",e.summary));
         area.append(article);
       }
-    }
-    const related=ctx.links.filter(w=>history.some(e=>[e.user,e.summary].some(text=>
-      text?.includes("/"+w.environmentId+"/"+w.threadId+")"))));
-    if(related.length) {
-      section(t("Related chats","相关对话"));
-      for(const w of related) area.append(button(w.title+" ↗",()=>go(w.threadId,w.environmentId),"plain"));
     }
     if(archive || c.status==="done") return;
     if(state.confirm) {
@@ -242,7 +351,7 @@ function renderTasks(node,initial,reading) {
     try {
       const result=await ctx.work.archive(query,offset);
       if(disposed || archive!==page)return;
-      page.cards=result.cards;
+      page.cards=result.cards.map(c=>({...c,state:c.status}));
       page.total=result.total;
     } catch(error) {
       if(disposed || archive!==page)return;
@@ -264,7 +373,7 @@ function renderTasks(node,initial,reading) {
     const range=cards.length?(offset+1)+"–"+(offset+cards.length)+" / "+total:String(total);
     bottom.append(el("span","range",t("Archive","归档")+" · "+range),prev,next);
   }
-  function closeSearch() {state.search=false;state.query="";state.closed[3]=true;back();}
+  function closeSearch() {state.search=false;state.query="";state.closed=true;back();}
   function submitOnEnter(text,submit) {
     text.onkeydown=e=>{
       if(e.key!=="Enter" || e.isComposing || e.repeat)return;
@@ -299,7 +408,7 @@ function renderTasks(node,initial,reading) {
       const search=el("input","input");
       search.placeholder=t("Search tasks","搜索工作");search.setAttribute("aria-label",search.placeholder);
       search.value=state.query;search.oninput=()=>{
-        state.query=search.value;state.scroll=0;state.closed=state.query ? [false,false,false,false] : [false,false,false,true];
+        state.query=search.value;state.scroll=0;state.closed=!state.query.trim();
         draw();
       };
       top.append(search,button(t("Close search","关闭搜索"),closeSearch,"btn","close"));
@@ -320,7 +429,7 @@ function renderTasks(node,initial,reading) {
       t("Automatic organization paused · Check settings","自动整理已暂停 · 查看设置"),()=>ctx.settings(),"error"));
     if(!rows.length && state.query && !loading && !error)area.append(el("div","empty",t("No matching tasks","没有匹配的工作")));
     else {
-      sections.forEach((_,i)=>groupRows(rows,i,!state.query && !loading && !error));
+      taskRows(rows,!state.query && !loading && !error);
       if (!rows.length && !loading && !error && ctx.organizer?.mode==="off")
         area.append(button(t("Track with + or turn on automatic organization","用 ＋ 记录工作，或开启自动整理"),()=>ctx.settings(),"empty"));
     }
@@ -331,17 +440,30 @@ function renderTasks(node,initial,reading) {
       open.append(label,el("small","total",count));
       area.append(open);
     }
+    // Tell a turn that needed no change apart from one that failed.
+    const last=ctx.work.outcome?.();
+    if(last && !state.query && !loading && !error) {
+      const text={updated:t("updated","已更新"),none:t("nothing to record","无需记录"),failed:t("failed","失败"),
+        running:t("not finished","未完成")}[last.result];
+      const line=el("div","outcome",t("Last organized turn: ","最近一次整理：")+text+" · "+age(last.at));
+      line.dataset.result=last.result;
+      area.append(line);
+    }
   }
   function draw(scroll) {
     area.replaceChildren();bottom.replaceChildren();
     const page=archive || state;
-    const rows=archive ? archive.cards : ordered(ctx.work.list(),ctx.links,state.query);
-    const item=rows.find(r=>r.id===page.detail);
+    const all=archive ? archive.cards : ordered(ctx.work.list(),ctx.links,"",options());
+    const rows=archive || !state.query.trim() ? all : ordered(ctx.work.list(),ctx.links,state.query,options());
+    // A chat that just moved into a card continues there.
+    const item=rows.find(r=>r.id===page.detail) || (page.detail?.startsWith("[") &&
+      rows.find(r=>!r.link && options().threads(r).some(ref=>refKey(ref)===page.detail)));
+    if(item)page.detail=item.id;
     if(item) {
       toolbar=null;top.replaceChildren();
       detail(item,rows);
     } else {
-      shownSource=null;
+      shownSource=chat=null;
       page.detail=null;
       listToolbar();
       const field=top.querySelector("input");
@@ -359,11 +481,12 @@ function renderTasks(node,initial,reading) {
     if(nextOwner!==identity) {
       identity=nextOwner;
       state=reading.tasks=fresh();
-      archive=toolbar=version=null;
+      archive=toolbar=version=chat=null;
       busy=false;
     }
     ctx=next;
-    const key=JSON.stringify([ctx.zh,ctx.home.name,ctx.organizer,ctx.links,ctx.work.error(),
+    const key=JSON.stringify([ctx.zh,ctx.home.name,ctx.organizer,ctx.links,ctx.work.outcome?.(),
+      ctx.work.list().map(c=>options().threads(c).map(ref=>[ref,options().info(ref)])),ctx.work.error(),
       ctx.work.canRetry?.(),ctx.work.loading?.(),ctx.work.archiveCount?.()]);
     const latest=ctx.work.list();
     if(key===version && latest===cards && (!shownSource || shownStatus===sourceStatus(shownSource)))return;
@@ -389,4 +512,4 @@ function renderTasks(node,initial,reading) {
     root.remove();
   }};
 }
-module.exports={renderTasks,ordered};
+module.exports={renderTasks,ordered,needsCount};

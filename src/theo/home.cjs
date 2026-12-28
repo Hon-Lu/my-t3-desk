@@ -153,7 +153,8 @@ function installHome(native, tools) {
   const tr = (en, cn) => zh() ? cn : en;
   const shells = () => get(native.shells.threadShellsAtom);
   const projects = () => get(native.projectAtoms.projectsAtom).filter(p => p.environmentId === env && !p.archivedAt);
-  const find = threadId => shells().find(t => t.environmentId === env && t.id === threadId && !t.archivedAt);
+  const findIn = (environmentId,threadId) => shells().find(t => t.environmentId === environmentId && t.id === threadId && !t.archivedAt && !t.deletedAt);
+  const find = threadId => findIn(env,threadId);
   const warn = error => native.toastManager.add({type:"warning",title:error.message || String(error)});
   const root = () => clean(config().homeDirectory) + "/.t3/home";
   const read = () => readHomes(localStorage,env,root());
@@ -288,6 +289,25 @@ function installHome(native, tools) {
     catch(error) { settingsTarget=undefined; throw error; }
   }
   const visit = ref => navigate({to:"/$environmentId/$threadId",params:ref});
+  const shellInfo = t => {
+    const date=t.latestRun?.completedAt || t.updatedAt || t.createdAt;
+    return {title:t.title || tr("Untitled","未命名"),status:tools.shellStatus(t),at:date?.epochMilliseconds ?? Date.parse(date)};
+  };
+  // Load one chat for an open task page, then let go of it. Never keep a
+  // subscription on a chat the user has not opened.
+  async function readThread(ref) {
+    if (!findIn(ref.environmentId,ref.threadId)) return null;
+    const atom=native.detail.quietThreadAtom({environmentId:ref.environmentId,threadId:ref.threadId});
+    const release=registry.subscribe(atom,()=>{});
+    try {
+      const projection=await until(()=>{
+        const value=get(atom)?.projection;
+        return value?.thread?.id===ref.threadId && value;
+      });
+      return tools.latestExchange(projection);
+    } catch { return null; }
+    finally { release(); }
+  }
   async function open(h=selected()) {
     if (!h) return showSettings();
     if (!active(h)) throw new Error(tr("Home is unavailable. Check Settings → Home.", "Home 不可用，请检查设置 → Home。"));
@@ -519,14 +539,31 @@ function installHome(native, tools) {
         tools.rememberLaunches(latest,sources(latest,data),env,find);
       }),paused:()=>busy || !current(),
     });
-    const work=tools.createWork({env,homeId,threadId,zh,
+    // Shells are the live source. A subagent without one still has its state
+    // in the projection of the Home that started it.
+    const atom=native.detail.quietThreadAtom({environmentId:env,threadId});
+    const subagents=()=>get(atom)?.projection?.subagents || [];
+    function threadInfo(ref) {
+      const shell=findIn(ref.environmentId,ref.threadId);
+      if (shell) return shellInfo(shell);
+      const child=ref.environmentId===env && subagents().find(s=>s.childThreadId===ref.threadId);
+      if (!child) return;
+      const status=child.status==="completed" ? "ready" : child.status==="failed" ? "failed" :
+        ["cancelled","interrupted"].includes(child.status) ? "stopped" : "working";
+      return {title:child.title || ref.title || tr("Untitled","未命名"),status,at:Date.parse(child.completedAt || child.updatedAt)};
+    }
+    const work=tools.createWork({env,homeId,threadId,zh,threadInfo,
       store:tools.createTaskStore?.(native,run,env,homeId,threadId),
       selection:()=>organizer(current()),
       classify:request=>tools.classifyLocal(native,run,env,request),
       changed:schedule,warn});
-    const atom=native.detail.quietThreadAtom({environmentId:env,threadId});
+    let children;
     const observe=()=>{
       const projection=get(atom)?.projection;
+      if (children!==projection?.subagents) {
+        children=projection?.subagents;
+        schedule();
+      }
       if (projection && current()?.threadId===threadId && enabled()) {
         Promise.resolve(work.observe(projection)).catch(warn);
       }
@@ -543,7 +580,7 @@ function installHome(native, tools) {
         release=undefined;
       }
     }
-    return {reporter,work,refresh,dispose(){release?.();work.dispose();reporter.dispose();}};
+    return {reporter,work,refresh,threadInfo,threadsOf:card=>tools.cardThreads(card,work.list(),subagents(),env),dispose(){release?.();work.dispose();reporter.dispose();}};
   }
 
   // Desktop pauses animation frames in hidden windows. The explicit CLI
@@ -625,16 +662,15 @@ function installHome(native, tools) {
         for (const w of viewed.watches) {
           const t=byId.get(tools.homeWatchKey(w.environmentId,w.threadId));
           if (!t || t.archivedAt) continue;
-          const date=t.latestRun?.completedAt || t.updatedAt || t.createdAt;
-          links.push({...w,title:t.title || tr("Untitled","未命名"),status:tools.shellStatus(t),
-            project:t.environmentId===env ? names.get(t.projectId) : undefined,at:date?.epochMilliseconds ?? Date.parse(date)});
+          links.push({...w,...shellInfo(t),project:t.environmentId===env ? names.get(t.projectId) : undefined});
         }
       }
-      const count=work.list().filter(row=>["review","decision"].includes(row.status)).length +
-        links.filter(l=>["approval","input","failed","action","limited","request"].includes(l.status)).length;
+      const {threadsOf,threadInfo}=ctx;
+      const count=tools.needsCount(work.list(),links,{threads:threadsOf,info:threadInfo});
       panels.sync({environmentId:env,memoryRuns,home:{...viewed,folders,excludedFolders,hiddenFolders},thread:active(viewed),
         manageSources:()=>showSettings(viewed,true).catch(warn),
-        work,links,organizer:organizer(viewed),visit,isThreadAvailable:id=>!!find(id),count,taskUnread:count>0,zh:zh(),settings:showSettings,warn});
+        work,links,organizer:organizer(viewed),visit,threadsOf,threadInfo,readThread,
+        isThreadAvailable:(id,environmentId=env)=>!!findIn(environmentId,id) || threadInfo({environmentId,threadId:id})!=null,count,taskUnread:count>0,zh:zh(),settings:showSettings,warn});
     }
     if (host?.isConnected) {
       const requested=lookup(settingsTarget?.id);

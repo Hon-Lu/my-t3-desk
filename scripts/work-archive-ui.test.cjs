@@ -82,7 +82,7 @@ test("Archive loads on demand, preserves searches and pages, and ignores superse
     type("docs");
     const current=input();
     current.setSelectionRange(1,3);
-    ctx.links=[{title:"Chat",threadId:"b",status:"ready"}];
+    ctx.links=[{title:"Chat",environmentId:"local",threadId:"b",status:"ready"}];
     view.sync(ctx);
     check(document.activeElement===current && current.selectionStart===1 && current.selectionEnd===3,"live refresh moved caret");
     check(!calls.length && pane.textContent.includes("No matching tasks"),"local search only");
@@ -148,7 +148,7 @@ test("Archive loads on demand, preserves searches and pages, and ignores superse
     check(!find(".mtw-row") && input().value==="docs","Back invalidates previous page and restores local search");
     view.sync({...ctx,home:{id:"b",name:"B"},thread:{id:"home:b"},zh:true});
     calls[6].resolve(page);await flush();
-    check(button("已归档工作") && !input() && pane.querySelectorAll(".mtw-row").length===1,"new Home is independent");
+    check(button("已归档工作") && !input() && pane.querySelectorAll(".mtw-row").length===2,"new Home is independent");
     click("已归档工作");
     calls[7].resolve({cards:[],total:0});await flush();
     check(pane.textContent.includes("没有匹配的工作"),"localized no matches");
@@ -225,22 +225,96 @@ test("Explicit Home cards refresh with automatic organization off and invalidate
     work.accept=id=>defer("accept",id);
     const view=mount();
     check(find(".mtw-clear") && !find(".mtw-row"),"empty manual list");
-    const review={...card(56,"review"),title:"範例程式試用"};
+    const review={...card(56,"review"),title:"範例程式試用",summary:"已完成三份範例。"};
     rows=[review];
     view.sync(ctx);
-    check(button("Needs you") && find(".mtw-num").textContent==="#56","new review in Needs you");
-    click(review.title+" · For review");
-    check(find(".mtw-name").textContent===review.title && button("Accept"),"review detail allows acceptance");
+    check(!find(".mtw-clear") && !find(".mtw-group") && find(".mtw-num").textContent==="#56","finished work is idle");
+    check(find(".mtw-hint").textContent===review.summary && !/For review|Discussing/.test(pane.textContent),"row shows the outcome");
+    click(review.title+" · Idle");
+    check(find(".mtw-name").textContent===review.title && button("Accept"),"any open card allows acceptance");
     click("Accept");
     const stale=button("Accept and close");
     check(stale && !calls.length,"only the user can confirm");
     rows=[{...review,status:"decision",pending:"Which build?"}];
     view.sync(ctx);
     stale.click();
-    check(pane.textContent.includes("Needs input · #56") && find(".mtw-pending").textContent==="Which build?",
+    check(pane.textContent.includes("Needs your answer · #56") && find(".mtw-pending").textContent==="Which build?",
       "same detail shows the new decision");
     check(button("Accept") && !button("Accept and close") && !calls.length && !warnings.length,"discard old confirmation");
     click("Back to tasks");
-    check(pane.querySelectorAll(".mtw-row").length===1 && button(review.title+" · Needs input"),"one updated card");
+    check(pane.querySelectorAll(".mtw-row").length===1 && button(review.title+" · Needs your answer") &&
+      find('.mtw-row[data-group="0"] .mtw-hint').textContent==="Which build?","one updated card says what to answer");
+  });
+});
+
+test("Every row opens in the panel, chats show their source and working chats with live state",t=>{
+  runBrowser(t,async ({pane,find,button,check,input,flush,click,fits,card,calls,warnings,defer,work,ctx,mount})=>{
+    const ref=(threadId,environmentId="local")=>({environmentId,threadId});
+    const status={import:"working",child:"stopped","peer-chat":"approval"}, gone=new Set(["old"]), visits=[];
+    const summary="已匯出 <b>三份</b>範例。";
+    const rows=[
+      {...card(1,"discussion"),summary,source:ref("import"),
+        threads:[ref("home:a"),ref("import"),ref("child"),{...ref("old"),title:"舊對話"}],
+        history:[{at:Date.now(),user:"",summary,pending:"",report:"Completed: 匯入範例"}]},
+      {...card(2,"discussion"),threads:[ref("peer-chat","peer")]},
+      {...card(3,"paused")},{...card(4)},
+    ];
+    work.list=()=>rows;
+    work.outcome=()=>({result:"failed",detail:"model",at:Date.now()});
+    ctx.links=[{...ref("import"),title:"匯入範例",status:"working",at:1},{...ref("fresh"),title:"新對話",status:"ready",at:2,project:"範例"}];
+    ctx.threadInfo=({threadId})=>status[threadId] && {title:"Chat "+threadId,status:status[threadId],at:1};
+    ctx.isThreadAvailable=id=>!gone.has(id);
+    ctx.visit=target=>visits.push(target);
+    ctx.readThread=target=>defer("read",target);
+    const view=mount();
+    const listed=()=>[...pane.querySelectorAll(".mtw-row")].map(b=>b.getAttribute("aria-label")).join();
+    rows.push({...card(5,"discussion"),threads:[ref("busy")]});status.busy="working";ctx.links[0].status="ready";
+    view.sync(ctx);
+    check(listed()==="Task 2 · Needs approval,Task 1 · Idle,新對話 · Idle,Task 3 · Later,Task 5 · Working","row order "+listed());
+    const icons=[2,1,3,5].map(n=>pane.querySelector('.mtw-row[aria-label^="Task '+n+' "] path').getAttribute("d"));
+    check(new Set(icons).size===4 && find(".mtw-state").title==="Needs approval","a different icon with a text label per state");
+    check(pane.querySelectorAll(".mtw-group").length===1 && button("Completed").getAttribute("aria-expanded")==="false","only completed work folds");
+    const zones=()=>[...pane.querySelectorAll(".mtw-zone")].map(e=>e.textContent).join();
+    check(zones()==="Later1,Working1" && find(".mtw-area").firstElementChild.className==="mtw-row","headings start below the untitled part");
+    check(getComputedStyle(find('.mtw-row[data-group="0"] .mtw-hint')).fontWeight!==getComputedStyle(find('.mtw-row[data-group="1"] .mtw-hint')).fontWeight,"what the user must do stands out");
+    click("Search tasks");await flush();
+    input().value="task";input().dispatchEvent(new Event("input"));
+    check(listed().endsWith("Task 3 · Later,Task 5 · Working,Task 4 · Completed"),"search shows matching completed work "+listed());
+    input().value="task 1";input().dispatchEvent(new Event("input"));
+    check(!zones() && listed()==="Task 1 · Idle","no empty headings");
+    click("Close search");
+    rows.pop();ctx.links[0].status="working";
+    view.sync(ctx);
+    check(pane.querySelectorAll(".mtw-row").length===4 && !button("匯入範例 · Working"),"a chat with a card has no second row");
+    check(find(".mtw-row .mtw-hint").textContent.includes("Chat peer-chat · Needs approval"),"merged approval stays visible");
+    check(find('.mtw-outcome[data-result="failed"]').textContent.includes("failed"),"a failed turn is not silent");
+    fits("list");
+    click("新對話 · Idle");
+    check(!visits.length && !find(".mtw-new") && pane.textContent.includes("Loading chat") && !button("Accept"),"a chat opens in place");
+    await flush();
+    check(calls.length===1 && calls[0].args[0].threadId==="fresh","read once");
+    view.sync(ctx);
+    calls[0].resolve({user:"整理 <i>範例</i>",summary:"已整理。"});await flush();await flush();
+    check(find(".mtw-quote").textContent==="整理 <i>範例</i>" && find(".mtw-note").textContent==="已整理。" && calls.length===1,"plain request and reply");
+    click("Open original chat ↗");
+    check(visits.length===1 && visits[0].threadId==="fresh" && visits[0].environmentId==="local","only the link navigates");
+    click("Back to tasks");click("新對話 · Idle");await flush();
+    calls[1].resolve(null);await flush();await flush();
+    check(pane.textContent.includes("Can’t read this chat"),"clear unreadable state");
+    // Once recorded, the open page continues as the card.
+    rows[0].threads.push(ref("fresh"));
+    view.sync({...ctx,links:[...ctx.links]});
+    check(find(".mtw-name").textContent==="Task 1","open chat follows its card");
+    const text=pane.textContent;
+    check(text.includes("This chat") && text.includes("Chat import") && text.includes("Stopped") && text.includes("舊對話") &&
+      !button("舊對話 ↗") && text.includes("Chat unavailable") && text.includes("Report · Completed: 匯入範例"),"working chats");
+    check(!find(".mtw-quote") && !find("b"),"a report is never shown as the user's words");
+    click("Open original chat ↗");click("Chat child ↗");
+    check(visits.slice(1).map(v=>v.threadId).join()==="import,child","source and subagent links");
+    fits("detail");
+    click("Back to tasks");click("Task 2 · Needs approval");click("Chat peer-chat ↗");
+    check(visits[visits.length-1].environmentId==="peer","linked environment");
+    view.sync({...ctx,zh:true});
+    check(pane.textContent.includes("执行对话") && pane.textContent.includes("等待审批") && !warnings.length,"localized");
   });
 });

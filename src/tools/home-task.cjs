@@ -7,7 +7,10 @@ const path=require("node:path");
 const {DatabaseSync}=require("node:sqlite");
 const {openStore,explicit}=require("./home-store.cjs");
 
-const usage='home-task.cjs review|discussion|decision "Title or #number" "exact user request or clause" ["note (required for decision)"]';
+// A running Home may still hold the earlier instructions with review,
+// discussion and decision. Those words keep working.
+const words={"needs-user":"decision",update:"discussion",decision:"decision",discussion:"discussion",review:"review"};
+const usage='home-task.cjs update|needs-user "Title or #number" "exact user request or clause" ["note (required for needs-user)"]';
 function check(ok) {
   if (!ok) throw Error("Invalid live Home request");
 }
@@ -40,9 +43,10 @@ function main(args) {
   if (args.length===1 && args[0]==="--help") return usage;
   const threadId=process.env.T3CODE_THREAD_ID;
   check(/^home:[\w-]+$/.test(threadId) && !process.env.T3CODE_MCP_SERVER);
-  const [status,target,raw,note=""]=args;
+  const [word,target,raw,note=""]=args;
+  const status=Object.hasOwn(words,word) ? words[word] : undefined;
   const {requestsFor,excerpt}=require("./work.cjs");
-  check((args.length===3 || args.length===4) && ["review","discussion","decision"].includes(status));
+  check((args.length===3 || args.length===4) && status);
   const quote=raw.replaceAll("\r\n","\n").trim();
   check(quote.length<=3200 && /[\p{L}\p{N}]/u.test(quote) && excerpt(quote,Infinity)===quote &&
     note.length<=640 && note===excerpt(note,Infinity));

@@ -16,7 +16,7 @@ const selected={provider:"codex",model:"gpt-6-luna"};
 const request="請替範例程式開一張待驗收卡，等我下週試用。";
 const action=["review","範例程式試用",request];
 const output={updates:[],additions:[]};
-const proposal={status:"review",quote:"U1",summary:["A1"],pending:[]};
+const proposal={quote:"U1",summary:["A1"],needsUser:false,pending:[]};
 
 // Same installed command, current folder, T3 projections, renderer and
 // separate SQLite connections as Desktop. Only the external model is stubbed.
@@ -135,7 +135,7 @@ test("multiple clauses cover a whole request without consuming other user messag
   await s.step("把乙改為待驗收，調整匯出。");
   assert.equal((await s.cli(["review","#2","把乙改為待驗收"])).title,"乙");
   s.add("同步修正預覽。",{creationSource:"mobile"});
-  s.answer({updates:[{id:b.id,...proposal,status:"discussion"}],additions:[
+  s.answer({updates:[{id:b.id,...proposal}],additions:[
     {...proposal,title:"調整匯出"},{...proposal,title:"同步修正預覽",quote:"U2",summary:["A2"]}]});
   await s.end("匯出已交付。預覽已交付。");
   assert.equal(s.modelCalls.length,1);
@@ -243,7 +243,7 @@ test("a failed second card keeps its request eligible and replays cannot undo ma
   s.answer({updates:[{...proposal,id:first.id}],additions:[{...proposal,title:"更新索引"}]});
   await s.end("索引已更新。");
   assert.deepEqual(s.modelCalls.map(c=>c.user),[{U1:rest}]);
-  assert.deepEqual(s.work.list().map(c=>c.status).sort(),["done","review"]);
+  assert.deepEqual(s.work.list().map(c=>c.status).sort(),["discussion","done"]);
   assert.equal(s.work.error(),"");
 });
 
@@ -288,7 +288,7 @@ test("reject non-Home, wrong folder, stale session, non-human root, unrelated ru
 test("a queued old turn cannot downgrade a later explicit edit even when it claims the new revision",async t=>{
   const s=await lab(t);
   const card=await s.work.track(action[1]);
-  const change={...output,updates:[{...proposal,id:card.id,status:"discussion"}]};
+  const change={...output,updates:[{...proposal,id:card.id}]};
   const {promise,resolve}=Promise.withResolvers();
   s.answer(promise);
   await s.step("做第一件事");
@@ -311,4 +311,23 @@ test("a queued old turn cannot downgrade a later explicit edit even when it clai
   assert.equal(s.modelCalls.length,3);
   assert.equal(s.work.list()[0].status,"discussion");
   assert.equal(s.work.list()[0].history[0].runId,"run-4");
+});
+
+test("the current words and the ones a running Home may still use both work, only a question needs the user",async t=>{
+  const s=await lab(t);
+  await s.step("記下匯出結果，另記版本選擇，再記舊寫法。");
+  await s.cli(["update","匯出","記下匯出結果","已匯出三份範例。"]);
+  await assert.rejects(s.cli(["needs-user","版本","另記版本選擇"]));
+  await s.cli(["needs-user","版本","另記版本選擇","要用甲版還是乙版？"]);
+  await s.cli(["discussion","舊寫法","再記舊寫法","仍可使用"]);
+  await assert.rejects(s.cli(["constructor","其他","記舊"]));
+  await s.end();
+  const rows=Object.fromEntries(s.work.list().map(c=>[c.title,c]));
+  assert.equal(rows["匯出"].status,"discussion");
+  assert.equal(rows["匯出"].summary,"已匯出三份範例。");
+  assert.equal(rows["版本"].status,"decision");
+  assert.equal(rows["版本"].pending,"要用甲版還是乙版？");
+  assert.equal(rows["舊寫法"].status,"discussion");
+  assert.equal(s.modelCalls.length,0);
+  assert.equal(s.work.outcome().detail,"explicit");
 });

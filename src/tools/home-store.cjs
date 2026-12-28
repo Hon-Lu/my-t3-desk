@@ -68,11 +68,19 @@ function openStore(scope,readOnly=false) {
   } catch(e) { db.close(); throw e; }
 }
 
+// source is where the work began. threads are the chats doing it. Cards saved
+// by an older Desk have neither.
+const linked=ref=>["environmentId","threadId"].every(k=>typeof ref?.[k]==="string" && ref[k].length>0 && ref[k].length<=500) &&
+  (ref.title==null || (typeof ref.title==="string" && ref.title.length<=120));
+function origin(db,card) {
+  card.source??={environmentId:db.prepare("SELECT env FROM owner").get().env,threadId:card.threadId};
+}
 function validate(c) {
   if (!c?.id || !c.threadId || !c.title || !Number.isSafeInteger(c.at) || !statuses.has(c.status) ||
       !["id","threadId","title","origin","summary","pending"].every(k=>typeof c[k]==="string") ||
       !Array.isArray(c.history) || c.history.length>10 || c.history.some(e=>!e || !Number.isSafeInteger(e.at) ||
         typeof e.summary!=="string" || typeof e.user!=="string") ||
+      (c.source!=null && !linked(c.source)) || (c.threads!=null && (!Array.isArray(c.threads) || c.threads.length>12 || !c.threads.every(linked))) ||
       (c.beforePause!=null && !["discussion","decision","review"].includes(c.beforePause))) throw Error("Invalid Home task");
 }
 
@@ -113,7 +121,8 @@ function snapshot(db,now) {
     .all(cutoff).map(decode);
   const archived=db.prepare("SELECT count(*) AS n FROM cards WHERE status='done' AND at<=?").get(cutoff).n;
   const first=db.prepare("SELECT min(at) AS at FROM cards WHERE status='done' AND at>?").get(cutoff).at;
-  return {cards,archived,expires:first==null ? null : first+month,seeded:!!db.prepare("SELECT seeded FROM owner").get().seeded};
+  const outcome=hasOutcomes(db) ? {...db.prepare("SELECT at,result,detail FROM outcomes ORDER BY seq DESC LIMIT 1").get()} : {};
+  return {cards,archived,outcome:outcome.result ? outcome : null,expires:first==null ? null : first+month,seeded:!!db.prepare("SELECT seeded FROM owner").get().seeded};
 }
 function archive(db,{query="",offset=0},now) {
   if (!Number.isSafeInteger(offset) || offset<0 || typeof query!=="string") throw Error("Invalid archive page");
@@ -128,6 +137,18 @@ function archive(db,{query="",offset=0},now) {
   const total=db.prepare("SELECT count(*) AS n"+where).get(cutoff).n;
   const cards=db.prepare("SELECT *"+where+" ORDER BY at DESC,number DESC LIMIT 30 OFFSET ?").all(cutoff,offset).map(decode);
   return {cards,total};
+}
+
+// One result per organized turn: updated, none or failed. It starts as running,
+// so a turn cut off by a reload or crash never looks like nothing to record.
+const hasOutcomes=db=>!!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outcomes'").get();
+function settle(db,receipt,result,detail,at) {
+  if (!["running","updated","none","failed"].includes(result) || typeof detail!=="string" || detail.length>40)
+    throw Error("Invalid organizer result");
+  db.exec("CREATE TABLE IF NOT EXISTS outcomes(seq INTEGER PRIMARY KEY, receipt TEXT NOT NULL UNIQUE, at INTEGER NOT NULL, result TEXT NOT NULL, detail TEXT NOT NULL)");
+  db.prepare("INSERT INTO outcomes(receipt,at,result,detail) VALUES(?,?,?,?) "+
+    "ON CONFLICT(receipt) DO UPDATE SET at=excluded.at,result=excluded.result,detail=excluded.detail").run(receipt,at,result,detail);
+  db.exec("DELETE FROM outcomes WHERE seq<=(SELECT max(seq)-512 FROM outcomes)");
 }
 
 function claim(db,receipt) {
@@ -154,10 +175,10 @@ function seed(db,{cards,receipts,last}) {
   }
 }
 
-function add(db,threadId,title,entry,status,now) {
+function add(db,threadId,title,entry,status,now,links={}) {
   const id=randomUUID();
   insert(db,{id,title,status,threadId,origin:entry?.user || title,at:entry?.at || now,
-    summary:entry?.summary || "",pending:entry?.pending || "",history:entry?[entry]:[]});
+    summary:entry?.summary || "",pending:entry?.pending || "",history:entry?[entry]:[],...links});
   return id;
 }
 
@@ -212,6 +233,7 @@ function explicit(db,verify,{number,title,status,note}) {
     let id;
     if (card) {
       id=card.id;
+      origin(db,card);
       card.history=[entry,...card.history].slice(0,10);
       Object.assign(card,{at,threadId,status,pending:entry.pending,summary:entry.summary || card.summary});
       replace(db,card);
@@ -224,16 +246,17 @@ function explicit(db,verify,{number,title,status,note}) {
   });
 }
 
-function apply(db,{rows,threadId,runId,ordinal,at,origin}) {
+function apply(db,{rows,threadId,runId,ordinal,at,origin:asked}) {
   const receipt=JSON.stringify([threadId,runId]);
-  if (!db.prepare("SELECT 1 FROM claims WHERE receipt=?").get(receipt)) return;
+  if (!db.prepare("SELECT 1 FROM claims WHERE receipt=?").get(receipt)) return 0;
+  let changes=0;
   const covered=handled(db,receipt);
   const prior=db.prepare("SELECT * FROM cards WHERE status!='done' OR at>?").all(at-month).map(decode);
   for (const row of rows) {
-    const {user,summary,pending,status}=row;
+    const {user,summary,pending,status,report,threads,source}=row;
     if (!editable(row) || !statuses.has(status)) throw Error("Invalid automatic task status");
     if (covered.some(e=>e.card===row.id || e.quote===user)) continue;
-    const entry={threadId,runId,ordinal,at,user,summary,pending};
+    const entry={threadId,runId,ordinal,at,user,summary,pending,...(report ? {report} : {})};
     if (row.id) {
       const card=existing(db,row.id);
       if (!editable(card) || card.rev!==row.rev) continue;
@@ -242,14 +265,29 @@ function apply(db,{rows,threadId,runId,ordinal,at,origin}) {
       const last=card.history[0];
       if (last?.threadId===threadId && last.ordinal && ordinal ?
           last.ordinal>=ordinal : last?.at>at) continue;
+      origin(db,card);
       card.history=[entry,...card.history].slice(0,10);
       Object.assign(card,{at,threadId,pending,status,summary:summary||card.summary});
+      if (threads) card.threads=threads;
       replace(db,card);
+      changes++;
     } else if (!db.prepare("SELECT 1 FROM cards WHERE title_key=?").get(key(row.title)) &&
-        !prior.some(c=>c.origin===user || (c.history[0]?.runId===runId && c.origin===origin))) {
-      add(db,threadId,row.title,entry,status,at);
+        !prior.some(c=>user && (c.origin===user || (c.history[0]?.runId===runId && c.origin===asked)))) {
+      add(db,threadId,row.title,entry,status,at,{...(threads ? {threads} : {}),...(source ? {source} : {})});
+      changes++;
     }
   }
+  return changes;
+}
+
+// An explicit Home edit covers the whole turn. Attach the chats it started
+// without touching the text, status or order of the card.
+function attach(db,{card:id,refs}) {
+  const card=existing(db,id);
+  if (!editable(card) || !Array.isArray(refs) || !refs.length) return;
+  const all=[...(card.threads || []),...refs];
+  card.threads=all.filter((ref,i)=>all.findIndex(r=>r.environmentId===ref.environmentId && r.threadId===ref.threadId)===i).slice(-12);
+  replace(db,card);
 }
 
 function act(db,r,now) {
@@ -297,9 +335,19 @@ function execute(db,r,now=Date.now()) {
     if (r.op==="claim") {
       const receipt=JSON.stringify([r.threadId,r.runId]);
       claimed=claim(db,receipt);
-      if (claimed) coverage=handled(db,receipt);
+      if (claimed) {
+        coverage=handled(db,receipt);
+        settle(db,receipt,"running","",now);
+      }
     }
-    else if (r.op==="apply") apply(db,r);
+    else if (r.op==="apply") {
+      const changes=apply(db,r);
+      settle(db,JSON.stringify([r.threadId,r.runId]),changes ? "updated" : "failed",changes ? r.partial || changes<r.rows.length ? "partial" : "" : "conflict",now);
+    }
+    else if (r.op==="outcome") {
+      if (r.threads) attach(db,r.threads);
+      settle(db,JSON.stringify([r.threadId,r.runId]),r.result,r.detail,now);
+    }
     else if (["track","pause","resume","accept"].includes(r.op)) id=act(db,r,now);
     else if (!["list","seed"].includes(r.op)) throw Error("Unknown task operation");
     return {...snapshot(db,now),id,claimed,coverage};

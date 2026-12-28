@@ -16,8 +16,8 @@ const section = dir => [
   "- Follow the selected project’s local instructions. Skills shared with this Home do not change your working directory.",
   ...(dir ? [
     '- Only when the user explicitly asks to add/change a task card, run from this Home: node "' + dir.replaceAll("\\","/") +
-    '/home-task.cjs" review|discussion|decision "title or #number" "exact user text" ["note (required for decision)"]. ' +
-    'Quote the whole request for a single card alone. Otherwise quote one unique, non-overlapping span per card covering only the work handled. In mixed replies confirm each with #number and exact title on a separate line. Escape shell arguments. No secrets. Only the user accepts. Leave routine work to automatic organization.'
+    '/home-task.cjs" update|needs-user "title or #number" "exact user text" ["note (required for needs-user)"]. ' +
+    'Use needs-user only if work cannot continue until the user answers what the note asks. Otherwise use update with the outcome so far. Quote the whole request for a single card alone. Otherwise quote one unique, non-overlapping span per card covering only the work handled. In mixed replies confirm each with #number and exact title on a separate line. Escape shell arguments. No secrets. Only the user accepts. Leave routine work to automatic organization.'
   ] : []),
   "- This folder survives a fresh start. Keep useful notes here, never secrets.",
   END

@@ -39,9 +39,13 @@ function lab() {
       present:{serverConfigsAtom:"config",providersByEnvironmentAtom:"providers"},drafts:{getState:()=>({})},
       shells:{threadShellsAtom:"threads"},projectAtoms:{projectsAtom:"projects"},
       files:{create:"project"},threadCommands:{create:"thread",snapshotAtom:()=>"snapshot",interruptTurn:"stop"},
-      detail:{quietThreadAtom:({threadId})=>({projection:{runs:[],messages:data.messages?.[threadId] || []}})},React:{useRef:()=>({current:{isConnected:true}}),
+      detail:{quietThreadAtom:({threadId})=>({get projection() { return {thread:{id:threadId},runs:[],subagents:data.subagents?.[threadId],messages:data.messages?.[threadId] || []}; }})},React:{useRef:()=>({current:{isConnected:true}}),
         useLayoutEffect:fn=>fn(),createElement(){}},toastManager:{add:v=>warnings.push(v.title)},
-      registry:{get:k=>typeof k==="string" ? data[k] : k,subscribe:()=>()=>{}},
+      registry:{get:k=>typeof k==="string" ? data[k] : k,subscribe:atom=>{
+        const held=atom?.projection && data.held;
+        if (held) held.push(atom);
+        return ()=>{ if (held) held.splice(held.indexOf(atom),1); };
+      }},
       command:async(registry,op,{input})=>{
         calls.push(op);
         const row={...input,environmentId:"local"};
@@ -58,6 +62,7 @@ function lab() {
     const controller=module.exports.installHome(native,{
       ...require("../src/theo/adopt.cjs"),
       ...require("../src/theo/sources.cjs"),...require("../src/theo/watch.cjs"),
+      ...require("../src/theo/tasks.cjs"),...require("../src/theo/work.cjs"),
       createEditors:()=>({prune(){},checkDraft(){}}),createHomeSkills:()=>({load:async h=>{state.loaded=h.projectId;}}),createHomePanels:()=>({sync:ctx=>{state.panel=ctx;}}),
       taskModels:()=>({resolve:()=>({mode:"off"})}),
       createReporter:liveReporter ? options=>require("../src/theo/reporter.cjs").createReporter({
@@ -71,7 +76,7 @@ function lab() {
           return {};
         }
         transfer.files.set("adopted-"+receipt.id+".json",{exists:true,contents:JSON.stringify(receipt)});
-      },createWork:()=>({list:()=>[],load:async()=>true,observe(){},dispose(){}}),renderSettings:(_,opts)=>{state.settings=opts;}
+      },createWork:()=>({list:()=>data.cards || [],load:async()=>true,observe(){},dispose(){}}),renderSettings:(_,opts)=>{state.settings=opts;}
     });
     const ui={mobile(){},router:{navigate:ref=>sessions.push(ref)}};
     controller.settings();
@@ -338,4 +343,35 @@ test("legacy browser-only and unsynced work cannot be mistaken for an empty jour
   assert.throws(check,{reason:"sync-pending"});
   assert.equal(adoptionId({querySelector:()=>({content:"1"})}),undefined);
   assert.equal(adoptionId({querySelector:()=>({content:crypto.randomUUID(),dataset:{deskBuild:"other"}})}),undefined);
+});
+
+test("watched chats merge into their card without hiding what needs the user, and open on demand only",async()=>{
+  const s=lab(), win=s.windowView();
+  await s.settle(win);
+  const [home]=s.read().homes;
+  win.ui.target={threadRef:{environmentId:"local",threadId:home.threadId}};
+  const shell=(id,extra)=>({id,environmentId:"local",projectId:"p",title:"Chat "+id,createdAt:"2026-01-01T00:00:00Z",...extra});
+  const ref=threadId=>({environmentId:"local",threadId});
+  s.data.threads=[...s.data.threads,shell("import",{hasPendingApprovals:true}),shell("export"),
+    {...shell("peer-chat"),environmentId:"peer"},shell("gone",{archivedAt:"2026-01-02T00:00:00Z"})];
+  s.data.subagents={[home.threadId]:[{id:"n1",threadId:home.threadId,runId:"r1",childThreadId:"child",title:"Survey",status:"running",updatedAt:"2026-01-01T00:00:00Z"}]};
+  const card=(id,status,threads)=>({id,number:1,rev:1,title:id,status,at:5,threadId:home.threadId,history:[],threads});
+  s.data.cards=[card("a","discussion",[ref("import"),{environmentId:"peer",threadId:"peer-chat"}]),card("b","decision",[ref("child")])];
+  await win.state.settings.patch(home,{watches:[ref("import"),ref("export")]});
+  win.paint(); await s.settle(win);
+  const panel=win.state.panel;
+  assert.equal(panel.count,2);
+  assert.equal(panel.threadInfo(ref("child")).status,"working");
+  assert.equal(panel.threadInfo({environmentId:"peer",threadId:"peer-chat"}).title,"Chat peer-chat");
+  assert.equal(panel.isThreadAvailable("peer-chat"),false);
+  assert.equal(panel.isThreadAvailable("peer-chat","peer"),true);
+  assert.equal(panel.isThreadAvailable("gone"),false);
+  assert.deepEqual(Array.from(panel.links,l=>l.status),["approval","ready"]);
+  // The page reads a chat once and keeps no subscription afterwards.
+  s.data.held=[];
+  s.data.messages={export:[{id:"m",threadId:"export",runId:"r",role:"user",createdBy:"user",creationSource:"web",text:"Export samples"},
+    {id:"n",threadId:"export",runId:"r",role:"assistant",text:"Three samples exported."}]};
+  assert.deepEqual({...await panel.readThread(ref("export"))},{user:"Export samples",summary:"Three samples exported."});
+  assert.deepEqual(s.data.held,[]);
+  assert.equal(await panel.readThread(ref("gone")),null);
 });
